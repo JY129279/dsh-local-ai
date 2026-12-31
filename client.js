@@ -39,10 +39,10 @@ window.__ModuleLoader__.load({
 .lai-h2 small{color:var(--lai-muted);font-weight:400;font-size:12px}
 .lai-btn{appearance:none;height:34px;border:1px solid var(--lai-line2);background:transparent;color:var(--lai-text);border-radius:10px;padding:0 14px;font:inherit;font-size:13px;font-weight:500;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;transition:background .15s,border-color .15s,opacity .15s}
 .lai-btn:hover{background:color-mix(in srgb,var(--lai-text) 8%,transparent);border-color:var(--lai-line2)}
-.lai-btn:disabled{opacity:.45;cursor:default;background:transparent}
+.lai-btn:disabled{opacity:.65;cursor:default;background:transparent}
 .lai-btn.primary{background:linear-gradient(180deg,#5c96ff,#3d78f0);border-color:#3d78f0;color:#fff;font-weight:600;min-width:76px}
 .lai-btn.primary:hover{filter:brightness(1.07);background:linear-gradient(180deg,#5c96ff,#3d78f0)}
-.lai-btn.primary:disabled{filter:grayscale(.4);opacity:.5}
+.lai-btn.primary:disabled{background:var(--lai-card2);border-color:var(--lai-line2);color:var(--lai-muted);opacity:1;filter:none}
 .lai-btn.danger{color:var(--lai-err);border-color:color-mix(in srgb,var(--lai-err) 55%,transparent);min-width:76px}
 .lai-btn.danger:hover{background:color-mix(in srgb,var(--lai-err) 12%,transparent)}
 .lai-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
@@ -71,6 +71,12 @@ window.__ModuleLoader__.load({
 .lai-presets button{font-size:11.5px;height:24px;padding:0 9px;border-radius:7px;border:1px solid var(--lai-line2);background:transparent;color:var(--lai-muted);cursor:pointer;font-family:inherit}
 .lai-presets button:hover{color:var(--lai-text);border-color:var(--lai-accent)}
 .lai-foot{color:var(--lai-muted);font-size:12px;margin-top:4px}
+.lai-loading-note{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--lai-muted);margin:0 0 8px}
+.lai-loadbar{height:4px;border-radius:4px;background:color-mix(in srgb,var(--lai-accent) 16%,transparent);overflow:hidden;margin:0 0 14px}
+.lai-loadbar>i{display:block;height:100%;width:36%;border-radius:4px;background:var(--lai-accent);animation:lai-indet 1.2s ease-in-out infinite}
+.lai-spin{width:12px;height:12px;border-radius:50%;border:2px solid var(--lai-line2);border-top-color:var(--lai-accent);animation:lai-spin .8s linear infinite;display:inline-block;flex:none}
+@keyframes lai-indet{0%{margin-left:-38%}100%{margin-left:102%}}
+@keyframes lai-spin{to{transform:rotate(360deg)}}
 `;
 
     function LocalAiIcon({ size }) {
@@ -119,7 +125,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         alive.current = true;
         refresh();
-        const id = setInterval(refresh, 2500);
+        const id = setInterval(refresh, 1200);
         return () => { alive.current = false; clearInterval(id); };
       }, [refresh]);
 
@@ -163,6 +169,11 @@ window.__ModuleLoader__.load({
         stat('推理后端', loaded ? String(loaded.backend || '').toUpperCase() : (st.backends && st.backends.length ? st.backends.length + ' 个后端可用' : '未探测到')),
         stat('上下文 / 输出上限', form ? form.contextSize + ' / ' + form.maxTokens : '—'),
         stat('本地路由', '127.0.0.1:' + ((st.router && st.router.port) || 8099)));
+
+      const loadingSecs = loading ? Math.max(0, Math.round((Date.now() - (st.loadingSince || Date.now())) / 1000)) : 0;
+      const loadNote = loading ? h('div', null,
+        h('div', { className: 'lai-loading-note' }, h('i', { className: 'lai-spin' }), `正在加载 ${loading} · 已等待 ${loadingSecs} 秒（首次加载约 1~2 分钟，期间可看下方日志）`),
+        h('div', { className: 'lai-loadbar' }, h('i'))) : null;
 
       const msgRow = h('div', { className: 'lai-row', style: { marginBottom: 12 } },
         err ? h('span', { className: 'lai-msg err' }, '错误：' + err) : null,
@@ -253,7 +264,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'lai-root' },
         h('style', null, CSS),
         h('div', { className: 'lai-page' },
-          header, statStrip, msgRow,
+          header, statStrip, loadNote, msgRow,
           !st && !err ? h('div', { className: 'lai-empty' }, '正在读取状态…') : null,
           st ? modelCard : null,
           settingsCard, backendsCard, gpuCard, providerCard, logCard));
