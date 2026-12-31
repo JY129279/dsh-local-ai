@@ -8,7 +8,7 @@
  */
 import { createServer, request as httpRequest } from 'node:http';
 import { spawn, spawnSync } from 'node:child_process';
-import { promises as fsp, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import { promises as fsp, existsSync, mkdirSync, readFileSync, readdirSync, watch, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
@@ -104,6 +104,19 @@ export function apply(ctx, config = {}) {
     try { writeFileSync(LOG_FILE, logs.join('\n') + '\n', 'utf8'); } catch { /* best effort */ }
   }
   const saveSettings = () => { try { writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), 'utf8'); } catch (e) { lastError = 'settings save failed: ' + e.message; } };
+
+  /**
+   * Callbacks created inside apply() inherit the loader's HMR AsyncLocalStorage context, so
+   * configEditor.editRow() called from them is rejected with "HMR transactions cannot be
+   * nested". claim the store for the duration of fn so the editor can open its own transaction.
+   */
+  function hmrEscape(fn) {
+    try {
+      const hmr = ctx.get('hmr');
+      if (hmr && hmr.executing && typeof hmr.executing.exit === 'function') return hmr.executing.exit(fn);
+    } catch { /* fall through */ }
+    return fn();
+  }
 
   // ---------------------------------------------------------------- backends
   const envFor = (backend) => {
@@ -441,6 +454,28 @@ export function apply(ctx, config = {}) {
   }
 
   let monitorTimer = null;
+  let watchTimer = null;
+  const watchers = [];
+
+  function scheduleAutoSync(reason) {
+    if (watchTimer) clearTimeout(watchTimer);
+    watchTimer = setTimeout(() => {
+      watchTimer = null;
+      rescan(true).then(() => log(`[auto] ${reason}，已重新扫描并同步 DSH 模型列表`)).catch((e) => log('[auto] ' + e.message));
+    }, 1200);
+  }
+
+  function watchModelDirs() {
+    for (const dir of settings.modelDirs || []) {
+      if (!dir || !existsSync(dir)) continue;
+      try {
+        const w = watch(dir, { recursive: true, persistent: false }, () => scheduleAutoSync(`模型目录有变化 (${dir})`));
+        w.on('error', () => {});
+        watchers.push(w);
+      } catch (e) { log('[watch] ' + dir + ': ' + e.message); }
+    }
+  }
+
   function monitor() {
     if (!gpu) sampleGpu();
     if (gpu && gpu.temp > settings.tempLimitC && loaded) {
@@ -503,9 +538,10 @@ export function apply(ctx, config = {}) {
       const payloadKey = JSON.stringify(cfg);
       if (!force && providerState.synced && payloadKey === lastProviderPayload) return;
       await ensureCredential();
-      await editor.editRow(entry, (current) => ({ ...current, ...cfg }));
+      await hmrEscape(() => editor.editRow(entry, (current) => ({ ...current, ...cfg })));
       lastProviderPayload = payloadKey;
       providerState = { synced: true, lastSyncAt: nowIso(), error: '' };
+      log(`[provider] 已同步 ${list.length} 个模型到 DSH（${list.map((m) => m.id).join(', ')}）`);
     } catch (e) {
       providerState = { synced: false, lastSyncAt: nowIso(), error: e.message };
       log('[provider] ' + e.message);
@@ -588,10 +624,10 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => {
     startRouter();
     ensureCredential().catch((e) => log('[credential] ' + e.message));
-    // Startup must not call configEditor.editRow: apply runs inside the loader's HMR
-    // transaction and a nested transaction is rejected ("HMR transactions cannot be nested").
-    // The provider row starts from the bundle patch; routes re-sync it on user actions.
-    rescan(false).catch((e) => log('[scan] ' + e.message));
+    // Scan models/backends, then sync the provider row through hmrEscape so the DSH model
+    // list is up to date as soon as the plugin loads, without any manual action.
+    rescan(false).then(() => syncProvider()).catch((e) => log('[startup] ' + e.message));
+    watchModelDirs();
     applyPowerLimit();
     monitorTimer = setInterval(monitor, 8000);
     if (monitorTimer.unref) monitorTimer.unref();
@@ -599,6 +635,8 @@ export function apply(ctx, config = {}) {
     return () => {
       disposed = true;
       if (monitorTimer) clearInterval(monitorTimer);
+      if (watchTimer) clearTimeout(watchTimer);
+      for (const w of watchers) { try { w.close(); } catch { /* ignore */ } }
       for (const d of routeDisposers) { try { d && d(); } catch { /* ignore */ } }
       try { router && router.close(); } catch { /* ignore */ }
       try { if (proc && proc.exitCode === null) spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* ignore */ }
