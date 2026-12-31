@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Local AI",
+    "description": "Local llama.cpp control panel and model provider: detect NVIDIA (CUDA), Intel (SYCL/Vulkan) and AMD (HIP/Vulkan) backends, load or unload a GGUF model with one click, choose the context size, pair a multimodal projector (mmproj), watch server logs, and use the loaded model in DSH chat like any other API model."
+  }
+}

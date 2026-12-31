@@ -1,0 +1,609 @@
+/**
+ * dsh-local-ai — Host half.
+ *
+ * Runs a tiny OpenAI-compatible router on 127.0.0.1:<routerPort> that fronts one
+ * llama-server process at a time. Chat requests for any registered GGUF model
+ * auto-load that model (swapping the previous one out). Pages and routes expose
+ * state, load/unload, settings, backend scan and logs.
+ */
+import { createServer, request as httpRequest } from 'node:http';
+import { spawn, spawnSync } from 'node:child_process';
+import { promises as fsp, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+const PLUGIN = 'dsh-local-ai';
+const DATA_DIR = process.env.DSH_LOCAL_AI_DATA || path.join(os.homedir(), '.dsh', 'plugin-data', PLUGIN);
+const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const LOG_FILE = path.join(DATA_DIR, 'llama-server.log');
+const API = '/api/local-ai';
+const KIND_ORDER = ['cuda', 'sycl', 'hip', 'vulkan'];
+
+const DEFAULTS = {
+  backendId: 'auto',
+  contextSize: 8192,
+  maxTokens: 4096,
+  ngpuLayers: 99,
+  kvType: 'q8_0',
+  flashAttn: true,
+  threads: 0,
+  parallel: 1,
+  powerLimitWatts: 0,
+  tempLimitC: 88,
+  routerPort: 8099,
+  upstreamPort: 8201,
+  autoLoadOnRequest: true,
+  loadTimeoutSec: 600,
+  modelDirs: [],
+  backendDirs: [],
+  runtimeDllDir: '',
+};
+
+function jsonResponse(status, obj) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+  });
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const nowIso = () => new Date().toISOString();
+const slug = (file) => {
+  let s = path.basename(file, path.extname(file)).toLowerCase();
+  s = s.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  return s || 'model';
+};
+
+export function apply(ctx, config = {}) {
+  const home = os.homedir();
+  const defaults = { ...DEFAULTS };
+  if (Array.isArray(config.modelDirs) && config.modelDirs.length) defaults.modelDirs = config.modelDirs.slice();
+  if (Array.isArray(config.backendDirs) && config.backendDirs.length) defaults.backendDirs = config.backendDirs.slice();
+  if (typeof config.runtimeDllDir === 'string') defaults.runtimeDllDir = config.runtimeDllDir;
+  if (Number.isFinite(config.routerPort)) defaults.routerPort = config.routerPort;
+  if (!defaults.modelDirs.length) defaults.modelDirs = [path.join(DATA_DIR, 'models')];
+
+  mkdirSync(DATA_DIR, { recursive: true });
+  let settings = { ...defaults };
+  try {
+    const saved = JSON.parse(readFileSync(SETTINGS_FILE, 'utf8'));
+    settings = { ...settings, ...saved };
+    // arrays from bundle config stay authoritative when saved ones are empty
+    if (!Array.isArray(settings.modelDirs) || !settings.modelDirs.length) settings.modelDirs = defaults.modelDirs;
+    if (!Array.isArray(settings.backendDirs) || !settings.backendDirs.length) settings.backendDirs = defaults.backendDirs;
+  } catch { /* first run */ }
+
+  /** @type {{kind:string,dir:string,exe:string,devices:string,error?:string}[]} */
+  let backends = [];
+  /** @type {{id:string,name:string,file:string,sizeMB:number,mmproj:string|null,mmprojSizeMB:number,dir:string}[]} */
+  let models = [];
+  /** @type {{id:string,pid:number,startedAt:string}|null} */
+  let loaded = null;
+  let proc = null;
+  let loading = null; // model id currently loading
+  let logs = [];
+  let lastError = '';
+  let powerStatus = { applied: null, message: '未设置显卡功耗上限', time: null };
+  let gpu = null; // latest nvidia-smi sample
+  let providerState = { synced: false, lastSyncAt: null, error: '' };
+  let lastProviderPayload = '';
+  let router = null;
+  let routerListening = false;
+  let disposed = false;
+  let loadChain = Promise.resolve();
+  let scanLock = Promise.resolve();
+  const routeDisposers = [];
+
+  const strip = (s) => String(s ?? '').replace(/\x1b\[[0-9;]*m/g, '');
+  function log(line) {
+    const text = strip(line).replace(/\r/g, '').trimEnd();
+    if (!text) return;
+    for (const part of text.split('\n')) {
+      logs.push(part.length > 400 ? part.slice(0, 400) + '…' : part);
+    }
+    if (logs.length > 600) logs.splice(0, logs.length - 600);
+    try { writeFileSync(LOG_FILE, logs.join('\n') + '\n', 'utf8'); } catch { /* best effort */ }
+  }
+  const saveSettings = () => { try { writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), 'utf8'); } catch (e) { lastError = 'settings save failed: ' + e.message; } };
+
+  // ---------------------------------------------------------------- backends
+  const envFor = (backend) => {
+    const parts = [backend.dir];
+    if (backend.kind === 'sycl' && settings.runtimeDllDir && existsSync(settings.runtimeDllDir)) parts.push(settings.runtimeDllDir);
+    parts.push(process.env.PATH || '');
+    const env = { ...process.env, PATH: parts.join(path.delimiter) };
+    if (backend.kind === 'sycl') {
+      env.ONEAPI_DEVICE_SELECTOR = env.ONEAPI_DEVICE_SELECTOR || 'level_zero:0';
+      env.ZES_ENABLE_SYSMAN = '1';
+      env.SYCL_CACHE_PERSISTENT = '1';
+      env.SYCL_CACHE_DIR = env.SYCL_CACHE_DIR || path.join(DATA_DIR, 'sycl-cache');
+    }
+    return env;
+  };
+
+  function classifyDir(dir) {
+    let names;
+    try { names = readdirSync(dir); } catch { return null; }
+    if (!names.includes('llama-server.exe')) return null;
+    const lower = names.map((n) => n.toLowerCase());
+    let kind = 'cpu';
+    if (lower.some((n) => n.startsWith('ggml-cuda') || n.startsWith('cublas'))) kind = 'cuda';
+    else if (lower.includes('ggml-sycl.dll')) kind = 'sycl';
+    else if (lower.some((n) => n.startsWith('ggml-hip') || n.startsWith('ggml-rocm'))) kind = 'hip';
+    else if (lower.includes('ggml-vulkan.dll')) kind = 'vulkan';
+    return { kind, dir, exe: path.join(dir, 'llama-server.exe') };
+  }
+
+  function probeDevices(backend) {
+    try {
+      const r = spawnSync(backend.exe, ['--list-devices'], { cwd: backend.dir, env: envFor(backend), timeout: 15000, encoding: 'utf8' });
+      const text = strip((r.stdout || '') + '\n' + (r.stderr || ''));
+      backend.devices = text.split('\n').filter((l) => l.trim()).slice(0, 14).join('\n');
+      if (r.error) backend.error = String(r.error.message || r.error);
+    } catch (e) { backend.error = e.message; }
+  }
+
+  async function scanBackends() {
+    const dirs = [...new Set(settings.backendDirs.filter(Boolean).map((d) => path.resolve(d)))];
+    const found = [];
+    for (const dir of dirs) {
+      const b = classifyDir(dir);
+      if (b) { probeDevices(b); found.push(b); } else log(`[scan] 跳过不是 llama.cpp 后端的目录: ${dir}`);
+    }
+    backends = found;
+  }
+
+  function chooseBackend() {
+    if (settings.backendId && settings.backendId !== 'auto') {
+      const b = backends.find((x) => x.dir === settings.backendId || x.kind === settings.backendId);
+      if (b) return b;
+    }
+    for (const kind of KIND_ORDER) {
+      const b = backends.find((x) => x.kind === kind);
+      if (b) return b;
+    }
+    return backends[0] || null;
+  }
+
+  // ---------------------------------------------------------------- models
+  async function scanModels() {
+    const roots = settings.modelDirs.filter((d) => d && existsSync(d));
+    const found = [];
+    const seen = new Set();
+    async function walk(dir, depth) {
+      let names;
+      try { names = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
+      for (const de of names) {
+        const full = path.join(dir, de.name);
+        if (de.isDirectory()) { if (depth < 2) await walk(full, depth + 1); continue; }
+        if (!/\.gguf$/i.test(de.name) || /mmproj/i.test(de.name)) continue;
+        let st;
+        try { st = await fsp.stat(full); } catch { continue; }
+        if (st.size < 20 * 1024 * 1024) continue; // skip tiny metadata files
+        if (seen.has(full)) continue;
+        seen.add(full);
+        found.push({ file: full, name: de.name, dir, sizeMB: Math.round(st.size / 1048576) });
+      }
+    }
+    for (const r of roots) await walk(r, 0);
+    models = [];
+    const used = new Set();
+    for (const m of found) {
+      let id = slug(m.name);
+      while (used.has(id)) id += '-2';
+      used.add(id);
+      // projector: same directory, its "mmproj" subdirectory, or the parent's "mmproj" subdirectory;
+      // prefer the candidate whose name shares the most tokens with the model file name.
+      let mmproj = null, mmprojSizeMB = 0;
+      try {
+        const lookDirs = [m.dir, path.join(m.dir, 'mmproj'), path.join(path.dirname(m.dir), 'mmproj')];
+        const seenDirs = new Set();
+        const cands = [];
+        for (const d of lookDirs) {
+          if (seenDirs.has(d) || !existsSync(d)) continue;
+          seenDirs.add(d);
+          let sib;
+          try { sib = await fsp.readdir(d, { withFileTypes: true }); } catch { continue; }
+          for (const f of sib) {
+            if (f.isFile() && /mmproj/i.test(f.name) && /\.gguf$/i.test(f.name)) cands.push(path.join(d, f.name));
+          }
+        }
+        if (cands.length) {
+          const tokens = (s) => new Set(s.toLowerCase().replace(/\.gguf$/i, '').split(/[^a-z0-9.]+/).filter((t) => t.length > 2 && !/^(mmproj|model|instruct|f16|f32|bf16|q4|q8|gguf|vl|it)$/.test(t)));
+          const mt = tokens(m.name);
+          let best = cands[0], bestScore = -1;
+          for (const c of cands) {
+            const ct = tokens(path.basename(c));
+            let score = 0;
+            for (const t of ct) if (mt.has(t)) score++;
+            if (score > bestScore) { bestScore = score; best = c; }
+          }
+          const st = await fsp.stat(best);
+          mmproj = best;
+          mmprojSizeMB = Math.round(st.size / 1048576);
+        }
+      } catch { /* none */ }
+      models.push({ id, name: m.name.replace(/\.gguf$/i, ''), file: m.file, sizeMB: m.sizeMB, mmproj, mmprojSizeMB, dir: m.dir });
+    }
+    models.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  // ---------------------------------------------------------------- llama-server
+  function buildArgs(m) {
+    const a = ['-m', m.file, '--host', '127.0.0.1', '--port', String(settings.upstreamPort)];
+    if (m.mmproj) a.push('--mmproj', m.mmproj);
+    a.push('-ngl', String(settings.ngpuLayers));
+    a.push('-c', String(settings.contextSize));
+    a.push('-b', '1024', '-ub', '256');
+    a.push('-fa', settings.flashAttn ? 'on' : 'off');
+    a.push('-ctk', settings.kvType, '-ctv', settings.kvType);
+    if (settings.threads > 0) a.push('-t', String(settings.threads));
+    if (settings.parallel > 1) a.push('--parallel', String(settings.parallel));
+    a.push('--jinja', '--metrics', '--alias', m.id);
+    a.push('--temp', '0.7', '--top-k', '40', '--top-p', '0.95', '--min-p', '0.05', '--repeat-penalty', '1.1');
+    return a;
+  }
+
+  function httpGetJson(port, pathname, timeout = 2000) {
+    return new Promise((resolve) => {
+      const req = httpRequest({ host: '127.0.0.1', port, path: pathname, method: 'GET', timeout }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+      });
+      req.on('error', () => resolve(null));
+      req.on('timeout', () => { req.destroy(); resolve(null); });
+      req.end();
+    });
+  }
+
+  async function waitHealthy(timeoutSec) {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutSec * 1000) {
+      if (disposed) throw new Error('plugin disposed');
+      if (!proc || proc.exitCode !== null) throw new Error('llama-server 进程提前退出: ' + (lastError || '见日志'));
+      const r = await httpGetJson(settings.upstreamPort, '/health', 1500);
+      if (r && r.status === 200) {
+        try { const j = JSON.parse(r.body); if (j && (j.status === 'ok' || j.status === 'no slot available' || j.status === undefined)) return; } catch { return; }
+      }
+      await sleep(400);
+    }
+    throw new Error(`等待 llama-server 就绪超时 (${timeoutSec}s)`);
+  }
+
+  async function stopLlama(reason = '') {
+    const p = proc;
+    proc = null;
+    loaded = null;
+    loading = null;
+    if (p && p.exitCode === null) {
+      log(`[stop] 卸载模型 ${reason || '(用户操作)'} pid=${p.pid}`);
+      try { spawnSync('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { try { p.kill('SIGKILL'); } catch { /* ignore */ } }
+      await sleep(400);
+    }
+  }
+
+  function startLlama(m, backend) {
+    const args = buildArgs(m);
+    lastError = '';
+    log(`[start] ${path.basename(backend.exe)} (${backend.kind}) ${args.join(' ')}`);
+    const p = spawn(backend.exe, args, { cwd: backend.dir, env: envFor(backend), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    proc = p;
+    p.stdout.on('data', (d) => log(d.toString('utf8')));
+    p.stderr.on('data', (d) => log(d.toString('utf8')));
+    p.on('exit', (code, signal) => {
+      log(`[exit] llama-server 退出 code=${code} signal=${signal || ''}`);
+      if (proc === p) { proc = null; loaded = null; }
+      if (code !== 0 && code !== null) lastError = `llama-server 退出码 ${code}`;
+    });
+    p.on('error', (e) => { lastError = 'spawn failed: ' + e.message; log('[error] ' + e.message); });
+    return p;
+  }
+
+  async function loadModel(modelId) {
+    const m = models.find((x) => x.id === modelId);
+    if (!m) throw new Error('未找到模型: ' + modelId);
+    if (loaded && loaded.id === modelId && proc && proc.exitCode === null) return;
+    const backend = chooseBackend();
+    if (!backend) throw new Error('没有可用的 llama.cpp 后端，请在设置里配置后端目录');
+    loading = modelId;
+    try {
+      await stopLlama('切换模型');
+      startLlama(m, backend);
+      await waitHealthy(settings.loadTimeoutSec);
+      loaded = { id: m.id, name: m.name, pid: proc.pid, backend: backend.kind, startedAt: nowIso(), contextSize: settings.contextSize };
+      log(`[ready] ${m.id} 已在 ${settings.upstreamPort} 就绪`);
+    } finally {
+      loading = null;
+    }
+  }
+
+  function runSerial(fn) {
+    const next = loadChain.then(fn, fn);
+    loadChain = next.catch(() => {});
+    return next;
+  }
+  const ensureLoaded = (modelId) => runSerial(async () => { await loadModel(modelId); });
+  const unloadModel = () => runSerial(async () => { await stopLlama('手动卸载'); });
+
+  // ---------------------------------------------------------------- router
+  function readBody(req, limit = 200 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let size = 0;
+      req.on('data', (c) => { size += c.length; if (size > limit) { reject(new Error('body too large')); req.destroy(); } else chunks.push(c); });
+      req.on('end', () => resolve(Buffer.concat(chunks)));
+      req.on('error', reject);
+    });
+  }
+
+  function proxyToUpstream(req, res, body, method) {
+    const headers = { ...req.headers, host: `127.0.0.1:${settings.upstreamPort}` };
+    if (body) headers['content-length'] = String(body.length);
+    delete headers['accept-encoding'];
+    return new Promise((resolve) => {
+      const up = httpRequest({ host: '127.0.0.1', port: settings.upstreamPort, path: req.url, method, headers }, (ur) => {
+        try { res.writeHead(ur.statusCode || 502, ur.headers); } catch { /* ignore */ }
+        ur.pipe(res);
+        ur.on('end', resolve);
+        ur.on('error', resolve);
+      });
+      up.on('error', (e) => {
+        try { res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ error: { message: 'llama-server 上游错误: ' + e.message, type: 'router_error' } })); } catch { /* ignore */ }
+        resolve();
+      });
+      if (body) up.write(body);
+      up.end();
+    });
+  }
+
+  function fallbackModelsJson() {
+    return JSON.stringify({ object: 'list', data: models.map((m) => ({ id: m.id, object: 'model', owned_by: 'local', created: 0 })) });
+  }
+
+  async function handleRouter(req, res) {
+    const pathname = new URL(req.url, 'http://127.0.0.1').pathname;
+    try {
+      if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*', 'access-control-allow-methods': 'GET,POST,OPTIONS' }); res.end(); return; }
+      if (pathname === '/health') {
+        const ok = !!(loaded && proc && proc.exitCode === null);
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ status: ok ? 'ok' : 'idle', loaded, loading, models: models.map((m) => m.id) }));
+        return;
+      }
+      if (pathname === '/v1/models' && req.method === 'GET') {
+        if (loaded && proc && proc.exitCode === null) return void await proxyToUpstream(req, res, null, 'GET');
+        res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(fallbackModelsJson());
+        return;
+      }
+      const body = req.method === 'GET' || req.method === 'HEAD' ? null : await readBody(req);
+      let modelId = null;
+      if (body && body.length && pathname.startsWith('/v1/')) {
+        try { const j = JSON.parse(body.toString('utf8')); modelId = typeof j.model === 'string' ? j.model : null; } catch { /* not json */ }
+      }
+      if (modelId && pathname !== '/v1/models') {
+        if (!models.some((m) => m.id === modelId)) {
+          res.writeHead(404, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: { message: `模型 "${modelId}" 未注册。已注册: ${models.map((m) => m.id).join(', ')}`, type: 'model_not_found' } }));
+          return;
+        }
+        if (settings.autoLoadOnRequest && (!loaded || loaded.id !== modelId || !proc || proc.exitCode !== null)) {
+          await ensureLoaded(modelId);
+        } else if (!loaded || loaded.id !== modelId || !proc || proc.exitCode !== null) {
+          res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: { message: `模型 ${modelId} 未加载；请先在本地 AI 面板加载，或开启自动加载`, type: 'model_not_loaded' } }));
+          return;
+        }
+      } else if (!loaded || !proc || proc.exitCode !== null) {
+        res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: { message: '没有加载任何本地模型', type: 'model_not_loaded' } }));
+        return;
+      }
+      await proxyToUpstream(req, res, body, req.method);
+    } catch (e) {
+      lastError = e.message;
+      log('[error] ' + e.message);
+      try { res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify({ error: { message: e.message, type: 'router_error' } })); } catch { /* ignore */ }
+    }
+  }
+
+  function startRouter() {
+    router = createServer((req, res) => { handleRouter(req, res).catch(() => {}); });
+    router.on('error', (e) => { lastError = 'router listen failed: ' + e.message; log('[error] ' + lastError); });
+    router.listen(settings.routerPort, '127.0.0.1', () => { routerListening = true; log(`[router] listening http://127.0.0.1:${settings.routerPort}`); });
+  }
+
+  // ---------------------------------------------------------------- gpu / power
+  function hasNvidia() { return spawnSync('nvidia-smi', ['--query-gpu=name', '--format=csv,noheader'], { timeout: 4000, encoding: 'utf8' }).status === 0; }
+
+  function sampleGpu() {
+    if (!hasNvidia()) { gpu = null; return; }
+    try {
+      const r = spawnSync('nvidia-smi', ['--query-gpu=name,temperature.gpu,power.draw,power.limit,memory.used,memory.total', '--format=csv,noheader,nounits'], { timeout: 4000, encoding: 'utf8' });
+      if (r.status === 0) {
+        const [name, temp, draw, limit, memUsed, memTotal] = (r.stdout || '').trim().split('\n')[0].split(',').map((s) => s.trim());
+        gpu = { name, temp: Number(temp), powerDraw: Number(draw), powerLimit: Number(limit), memUsed: Number(memUsed), memTotal: Number(memTotal) };
+      }
+    } catch { /* ignore */ }
+  }
+
+  function applyPowerLimit() {
+    const w = Number(settings.powerLimitWatts) || 0;
+    if (w <= 0) { powerStatus = { applied: false, message: '未设置显卡功耗上限', time: nowIso() }; return; }
+    if (hasNvidia()) {
+      const r = spawnSync('nvidia-smi', ['-pl', String(w)], { timeout: 6000, encoding: 'utf8' });
+      const out = strip((r.stdout || '') + (r.stderr || '')).trim();
+      powerStatus = { applied: r.status === 0, message: r.status === 0 ? `NVIDIA 功耗上限已设为 ${w} W` : `设置失败（需管理员）: ${out}`, time: nowIso() };
+      log('[power] ' + powerStatus.message);
+    } else {
+      powerStatus = { applied: false, message: '未找到 nvidia-smi；Intel/AMD 请在驱动面板限制功耗，本插件不运行压测，使用保守的上下文与批大小', time: nowIso() };
+      log('[power] ' + powerStatus.message);
+    }
+  }
+
+  let monitorTimer = null;
+  function monitor() {
+    if (!gpu) sampleGpu();
+    if (gpu && gpu.temp > settings.tempLimitC && loaded) {
+      log(`[safety] GPU ${gpu.temp}°C 超过阈值 ${settings.tempLimitC}°C，自动卸载 ${loaded.id}`);
+      lastError = `GPU 温度 ${gpu.temp}°C 超过阈值，已自动卸载`;
+      unloadModel().catch(() => {});
+    }
+  }
+
+  // ---------------------------------------------------------------- DSH provider sync
+  function providerModels() {
+    return models.map((m) => ({
+      id: m.id,
+      name: `${m.name}${m.mmproj ? ' · 多模态' : ''}（本地）`,
+      contextWindow: Number(settings.contextSize) || 8192,
+      maxTokens: Number(settings.maxTokens) || 4096,
+      input: m.mmproj ? ['text', 'image'] : ['text'],
+      reasoningEfforts: false,
+      compat: {
+        supportsStore: false,
+        supportsDeveloperRole: false,
+        supportsReasoningEffort: false,
+        maxTokensField: 'max_tokens',
+        thinkingFormat: 'qwen-chat-template',
+      },
+    }));
+  }
+
+  async function ensureCredential() {
+    try {
+      const credentials = ctx.get('credentials');
+      if (!credentials) return;
+      const ref = 'LOCAL_AI_API_KEY'; // credentialRef() only brands the string
+      const info = await credentials.describe(ref);
+      if (!info || !info.configured) await credentials.set(ref, 'local-no-key');
+    } catch (e) { log('[credential] ' + e.message); }
+  }
+
+  function findProviderEntry() {
+    try {
+      const editor = ctx.get('configEditor');
+      if (!editor) return null;
+      return editor.entries().find((e) => e?.options?.id === 'local-ai-provider') || null;
+    } catch { return null; }
+  }
+
+  async function syncProvider(force = false) {
+    try {
+      const list = providerModels();
+      if (!list.length) { providerState = { synced: false, lastSyncAt: null, error: '模型目录里没有发现 GGUF 文件' }; return; }
+      const editor = ctx.get('configEditor');
+      const entry = findProviderEntry();
+      if (!editor || !entry) { providerState = { synced: false, lastSyncAt: null, error: 'profile 中没有 local-ai-provider 行（可能被手动删除）' }; return; }
+      const cfg = {
+        models: list,
+        defaultContextWindow: Number(settings.contextSize) || 8192,
+        defaultMaxTokens: Number(settings.maxTokens) || 4096,
+        baseURL: `http://127.0.0.1:${settings.routerPort}/v1`,
+      };
+      const payloadKey = JSON.stringify(cfg);
+      if (!force && providerState.synced && payloadKey === lastProviderPayload) return;
+      await ensureCredential();
+      await editor.editRow(entry, (current) => ({ ...current, ...cfg }));
+      lastProviderPayload = payloadKey;
+      providerState = { synced: true, lastSyncAt: nowIso(), error: '' };
+    } catch (e) {
+      providerState = { synced: false, lastSyncAt: nowIso(), error: e.message };
+      log('[provider] ' + e.message);
+    }
+  }
+
+  async function rescan(sync = true) {
+    scanLock = scanLock.then(async () => {
+      await scanBackends();
+      await scanModels();
+      if (sync) await syncProvider();
+    }, async () => { await scanBackends(); await scanModels(); if (sync) await syncProvider(); });
+    await scanLock;
+  }
+
+  // ---------------------------------------------------------------- state / routes
+  function state() {
+    return {
+      ok: true,
+      settings,
+      backends: backends.map((b) => ({ kind: b.kind, dir: b.dir, devices: b.devices || '', error: b.error || '' })),
+      models,
+      loaded,
+      loading,
+      gpu,
+      power: powerStatus,
+      provider: providerState,
+      lastError,
+      router: { port: settings.routerPort, listening: routerListening },
+      logs: logs.slice(-120),
+    };
+  }
+
+  ctx.inject(['connection'], (c) => {
+    const routes = [
+      { path: `${API}/state`, methods: ['GET'], requestBody: 'buffered', fetch: async () => jsonResponse(200, state()) },
+      { path: `${API}/logs`, methods: ['GET'], requestBody: 'buffered', fetch: async () => jsonResponse(200, { logs: logs.slice(-300) }) },
+      { path: `${API}/rescan`, methods: ['POST'], requestBody: 'buffered', fetch: async () => { await rescan(); return jsonResponse(200, state()); } },
+      { path: `${API}/unload`, methods: ['POST'], requestBody: 'buffered', fetch: async () => { await unloadModel(); return jsonResponse(200, state()); } },
+      { path: `${API}/load`, methods: ['POST'], requestBody: 'buffered', fetch: async (request) => {
+        let body = {};
+        try { body = await request.json(); } catch { /* ignore */ }
+        const id = body && typeof body.modelId === 'string' ? body.modelId : '';
+        if (!id) return jsonResponse(400, { error: 'missing modelId' });
+        if (!models.some((m) => m.id === id)) return jsonResponse(404, { error: 'unknown model: ' + id });
+        ensureLoaded(id).catch((e) => { lastError = e.message; log('[error] ' + e.message); });
+        return jsonResponse(200, { accepted: true, modelId: id });
+      } },
+      { path: `${API}/settings`, methods: ['POST'], requestBody: 'buffered', fetch: async (request) => {
+        let body = {};
+        try { body = await request.json(); } catch { return jsonResponse(400, { error: 'bad json' }); }
+        const keys = ['backendId', 'contextSize', 'maxTokens', 'ngpuLayers', 'kvType', 'flashAttn', 'threads', 'parallel', 'powerLimitWatts', 'tempLimitC', 'autoLoadOnRequest', 'modelDirs', 'backendDirs', 'runtimeDllDir'];
+        const before = JSON.stringify(settings);
+        for (const k of keys) if (body && Object.prototype.hasOwnProperty.call(body, k)) settings[k] = body[k];
+        settings.contextSize = Math.max(512, Math.min(262144, Number(settings.contextSize) || 8192));
+        settings.maxTokens = Math.max(256, Math.min(65536, Number(settings.maxTokens) || 4096));
+        settings.ngpuLayers = Number(settings.ngpuLayers) || 0;
+        settings.threads = Number(settings.threads) || 0;
+        settings.parallel = Number(settings.parallel) || 1;
+        settings.powerLimitWatts = Number(settings.powerLimitWatts) || 0;
+        settings.tempLimitC = Number(settings.tempLimitC) || 88;
+        saveSettings();
+        applyPowerLimit();
+        const changed = before !== JSON.stringify(settings);
+        if (changed) {
+          await rescan();
+          await syncProvider();
+          const needReload = loaded && ['backendId', 'contextSize', 'ngpuLayers', 'kvType', 'flashAttn', 'threads', 'parallel'].some((k) => JSON.parse(before)[k] !== settings[k]);
+          if (needReload) ensureLoaded(loaded.id).catch((e) => { lastError = e.message; });
+        }
+        return jsonResponse(200, state());
+      } },
+    ];
+    for (const r of routes) {
+      try { const d = c.connection.fetch.register(r); if (typeof d === 'function') routeDisposers.push(d); } catch (e) { log('[route] ' + e.message); }
+    }
+  });
+
+  // ---------------------------------------------------------------- lifecycle
+  ctx.effect(() => {
+    startRouter();
+    // Startup must not call configEditor.editRow: apply runs inside the loader's HMR
+    // transaction and a nested transaction is rejected ("HMR transactions cannot be nested").
+    // The provider row starts from the bundle patch; routes re-sync it on user actions.
+    rescan(false).catch((e) => log('[scan] ' + e.message));
+    applyPowerLimit();
+    monitorTimer = setInterval(monitor, 8000);
+    if (monitorTimer.unref) monitorTimer.unref();
+    log('[plugin] dsh-local-ai host 已启动');
+    return () => {
+      disposed = true;
+      if (monitorTimer) clearInterval(monitorTimer);
+      for (const d of routeDisposers) { try { d && d(); } catch { /* ignore */ } }
+      try { router && router.close(); } catch { /* ignore */ }
+      try { if (proc && proc.exitCode === null) spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* ignore */ }
+      proc = null;
+      loaded = null;
+    };
+  });
+}

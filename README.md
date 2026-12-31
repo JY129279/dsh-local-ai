@@ -1,0 +1,54 @@
+# dsh-local-ai · 本地 AI（DSH 插件）
+
+给 **DeepSeek Harness (DSH)** 用的本地大模型部署 / 启动 / 调试面板，同时把本地模型接成 DSH 的模型提供者（`local-ai`）。
+
+- 侧边栏入口 **「本地 AI」**（和 插件 / 插件市场 / 插件工作台 同一排）。
+- 一键 **加载 / 卸载** 本地 GGUF 模型（llama.cpp）。
+- 自动探测三类显卡后端：**NVIDIA（CUDA）**、**Intel Arc（SYCL / Vulkan）**、**AMD（HIP / Vulkan）**；按目录里存在的 `ggml-*.dll` 识别 `llama-server.exe`。
+- 可调 **上下文大小**（512–262144）、输出上限、`-ngl` 层数、KV 量化；改动后自动重启已加载模型。
+- 多模态：模型同目录（或 `mmproj/` 子目录）有 `mmproj*.gguf` 时自动带上 `--mmproj`，并在 DSH 模型元数据里声明 `input: [text, image]`。
+- 内置 **OpenAI 兼容路由** `http://127.0.0.1:8099/v1`：DSH 请求哪个模型就自动切换加载哪个（可关），所以加载后的模型和其他 API 模型一样可用工具调用、技能、图片和其他插件。
+- 运行日志、后端设备、功耗上限（NVIDIA `nvidia-smi -pl`；Intel/AMD 走驱动面板，本插件不跑压力测试）。
+
+## 安装
+
+1. DSH → **插件** → **添加插件** → 选择本目录（或把打包好的 `.tgz` 拖进去），启用 `dsh-local-ai`。
+2. 重载/新开会话后，左侧会出现 **本地 AI** 图标。
+3. 在插件配置（`cordis.patch.yml` 的 `local-ai` 行）里按需修改 `modelDirs` / `backendDirs` / `runtimeDllDir`；其余都在页面里改。
+
+## 目录与配置
+
+插件第一次运行会在 `~/.dsh/plugin-data/dsh-local-ai/` 写 `settings.json`（页面保存的设置）和 `llama-server.log`（运行时日志）。
+
+| 配置项 | 说明 |
+|---|---|
+| `modelDirs` | 模型目录列表（递归 2 层找 `.gguf`，跳过 `mmproj*.gguf`） |
+| `backendDirs` | llama.cpp 构建目录列表；目录里要有 `llama-server.exe` 及 `ggml-*.dll` |
+| `runtimeDllDir` | SYCL 后端额外 DLL 目录（可选，如 oneAPI / IPEX 运行时） |
+| `routerPort` | 本地 OpenAI 路由端口，默认 8099 |
+
+页面设置（存 `settings.json`）：后端选择、上下文、最大输出、GPU 层数、功耗上限、温度阈值、请求自动加载、模型目录等。
+
+## 模型与多模态
+
+- 模型 id 由文件名生成：`Qwen3-VL-8B-Instruct-Q4_K_M.gguf` → `qwen3-vl-8b-instruct-q4-k-m`。
+- 视觉投影自动配对：同目录、同目录下 `mmproj/`、上级目录的 `mmproj/` 里找 `mmproj*.gguf`，按文件名词元重合度选最匹配的。
+- DSH 里使用：模型选择器选 **本地 AI（llama.cpp） → 对应模型**；第一次请求会等待模型加载。
+
+## 安全与散热
+
+- 插件不运行 `llama-bench` 之类的压力测试；批大小固定为较保守的 `-b 1024 -ub 256`。
+- NVIDIA：在页面填「功耗上限 W」，插件调用 `nvidia-smi -pl N`（需要管理员权限；失败会显示原因），并每 8 秒读温度，超过阈值自动卸载模型。
+- Intel / AMD：没有通用的免安装命令行限功耗工具，请在显卡驱动面板（如 Intel Graphics Software / Adrenalin）里手动限功耗；插件只提供显存/上下文级别的保守默认值。
+- 插件卸载或 DSH 退出会杀掉自己拉起的 `llama-server`。
+
+## 开发
+
+```powershell
+node --check index.js    # 语法检查
+node --check client.js
+```
+
+目录：`index.js`（Host：扫描/进程/路由/DSH provider 同步）、`client.js`（浏览器端页面，`window.__ModuleLoader__` 工厂格式）、`cordis.patch.yml`（插入 `local-ai` 行与 `local-ai-provider` 行）、`locale/`、`icon.svg`。
+
+MIT License.

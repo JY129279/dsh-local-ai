@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "本地 AI",
+    "description": "本地 llama.cpp 部署与调试面板，同时作为 DSH 的模型提供者：自动探测 NVIDIA（CUDA）、Intel（SYCL/Vulkan）、AMD（HIP/Vulkan）后端，一键加载或卸载 GGUF 模型，可调上下文大小，自动配对多模态视觉投影（mmproj），查看运行日志；加载后的模型在 DSH 对话里和其他 API 模型一样可用。"
+  }
+}

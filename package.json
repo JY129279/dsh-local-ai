@@ -1,0 +1,24 @@
+{
+  "name": "dsh-local-ai",
+  "version": "0.1.0",
+  "description": "Local AI control panel for DSH: one-click load/unload of local llama.cpp models on NVIDIA, Intel and AMD GPUs, context and multimodal settings, runtime logs, and a built-in OpenAI-compatible router exposed as a DSH model provider.",
+  "license": "MIT",
+  "author": "dsh-local-ai contributors",
+  "type": "module",
+  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "llama.cpp", "local-ai", "gguf", "multimodal"],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": ["index.js", "client.js", "cordis.patch.yml", "locale", "docs", "icon.svg", "README.md", "LICENSE"],
+  "icon": "./icon.svg",
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "immediately": true }
+  },
+  "engines": { "dsh": "^0.4.0-rc.2" },
+  "repository": { "type": "git", "url": "https://github.com/OWNER/dsh-local-ai.git" }
+}

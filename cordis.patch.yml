@@ -1,0 +1,52 @@
+- insert:
+    - id: local-ai
+      name: dsh-local-ai
+      config:
+        modelDirs:
+          - 'E:\AI\models'
+          - 'E:\AI\gguf'
+        backendDirs:
+          - 'E:\AI\IntelLlama\builds\sycl'
+          - 'E:\AI\IntelLlama\builds\vulkan'
+        runtimeDllDir: 'E:\ollama-intel-2.3.0b20250923-win'
+        routerPort: 8099
+    - id: local-ai-provider
+      name: '@deepseek-ai/dsh-llm-pi-ai/provider'
+      config:
+        provider: local-ai
+        displayName: 本地 AI（llama.cpp）
+        apiKeyEnv: LOCAL_AI_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:8099/v1
+        reasoning: off
+        defaultContextWindow: 8192
+        defaultMaxTokens: 4096
+        models:
+          - id: qwen3-vl-8b-instruct-q4-k-m
+            name: Qwen3-VL-8B-Instruct · 本地
+            contextWindow: 8192
+            maxTokens: 4096
+            input:
+              - text
+              - image
+            reasoningEfforts: false
+            compat:
+              supportsStore: false
+              supportsDeveloperRole: false
+              supportsReasoningEffort: false
+              maxTokensField: max_tokens
+              thinkingFormat: qwen-chat-template
+          - id: qwen3-5-35b-a3b-apex-mini
+            name: Qwen3.5-35B-A3B-APEX-Mini · 本地
+            contextWindow: 8192
+            maxTokens: 4096
+            input:
+              - text
+              - image
+            reasoningEfforts: false
+            compat:
+              supportsStore: false
+              supportsDeveloperRole: false
+              supportsReasoningEffort: false
+              maxTokensField: max_tokens
+              thinkingFormat: qwen-chat-template
