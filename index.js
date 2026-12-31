@@ -588,6 +588,7 @@ export function apply(ctx, config = {}) {
   // ---------------------------------------------------------------- lifecycle
   ctx.effect(() => {
     startRouter();
+    ensureCredential().catch((e) => log('[credential] ' + e.message));
     // Startup must not call configEditor.editRow: apply runs inside the loader's HMR
     // transaction and a nested transaction is rejected ("HMR transactions cannot be nested").
     // The provider row starts from the bundle patch; routes re-sync it on user actions.
