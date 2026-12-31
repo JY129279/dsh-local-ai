@@ -274,7 +274,6 @@ export function apply(ctx, config = {}) {
     const p = proc;
     proc = null;
     loaded = null;
-    loading = null;
     if (p && p.exitCode === null) {
       log(`[stop] 卸载模型 ${reason || '(用户操作)'} pid=${p.pid}`);
       try { spawnSync('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { try { p.kill('SIGKILL'); } catch { /* ignore */ } }
@@ -305,9 +304,9 @@ export function apply(ctx, config = {}) {
     if (loaded && loaded.id === modelId && proc && proc.exitCode === null) return;
     const backend = chooseBackend();
     if (!backend) throw new Error('没有可用的 llama.cpp 后端，请在设置里配置后端目录');
+    await stopLlama('切换模型');
     loading = modelId;
     try {
-      await stopLlama('切换模型');
       startLlama(m, backend);
       await waitHealthy(settings.loadTimeoutSec);
       loaded = { id: m.id, name: m.name, pid: proc.pid, backend: backend.kind, startedAt: nowIso(), contextSize: settings.contextSize };
