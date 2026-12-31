@@ -80,6 +80,7 @@ export function apply(ctx, config = {}) {
   let loaded = null;
   let proc = null;
   let loading = null; // model id currently loading
+  let loadingSince = null;
   let logs = [];
   let lastError = '';
   let powerStatus = { applied: null, message: '未设置显卡功耗上限', time: null };
@@ -319,6 +320,7 @@ export function apply(ctx, config = {}) {
     if (!backend) throw new Error('没有可用的 llama.cpp 后端，请在设置里配置后端目录');
     await stopLlama('切换模型');
     loading = modelId;
+    loadingSince = Date.now();
     try {
       startLlama(m, backend);
       await waitHealthy(settings.loadTimeoutSec);
@@ -326,6 +328,7 @@ export function apply(ctx, config = {}) {
       log(`[ready] ${m.id} 已在 ${settings.upstreamPort} 就绪`);
     } finally {
       loading = null;
+      loadingSince = null;
     }
   }
 
@@ -566,6 +569,7 @@ export function apply(ctx, config = {}) {
       models,
       loaded,
       loading,
+      loadingSince,
       gpu,
       power: powerStatus,
       provider: providerState,
@@ -645,3 +649,7 @@ export function apply(ctx, config = {}) {
     };
   });
 }
+
+// touch 07:33:04
+
+// hmr 07:36:54
