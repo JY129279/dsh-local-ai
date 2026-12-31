@@ -136,6 +136,7 @@ window.__ModuleLoader__.load({
       const loaded = st && st.loaded;
       const loading = st && st.loading;
       const setField = (k, v) => { formTouched.current = true; setForm((f) => ({ ...f, [k]: v })); };
+      const dirty = !!(form && st && JSON.stringify(form) !== JSON.stringify(pickForm(st.settings)));
 
       const pill = loaded
         ? h('span', { className: 'lai-pill' }, h('i', { className: 'lai-dot on' }), '运行中 · ' + loaded.name)
@@ -225,7 +226,8 @@ window.__ModuleLoader__.load({
             finally { setBusy(''); }
           } }, busy === 'save' ? '保存中…' : '保存并应用'),
           h('span', { className: 'lai-model-meta' }, '路由 http://127.0.0.1:' + ((st.router && st.router.port) || 8099) + '/v1 · provider: local-ai'),
-          st.power && st.power.message ? h('span', { className: 'lai-model-meta' }, '· ' + st.power.message) : null),
+          st.power && st.power.message ? h('span', { className: 'lai-model-meta' }, '· ' + st.power.message) : null,
+          dirty ? h('span', { className: 'lai-msg', style: { color: 'var(--lai-warn)', background: 'transparent', padding: 0 } }, '有未保存的更改 · 加载模型使用的是已保存的设置') : null),
         h('div', { className: 'lai-foot' }, '在对话的模型选择器里选「本地 AI（llama.cpp）」，无需重启 DSH。'));
 
       const backendsCard = st && h('div', { className: 'lai-card' },
