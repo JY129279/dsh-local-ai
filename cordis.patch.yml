@@ -8,13 +8,14 @@
         backendDirs:
           - 'E:\AI\IntelLlama\builds\sycl'
           - 'E:\AI\IntelLlama\builds\vulkan'
+          - 'D:\Aila-v0.4.3-win64\Aila-v0.4.3-win64'
         runtimeDllDir: 'E:\ollama-intel-2.3.0b20250923-win'
         routerPort: 8099
     - id: local-ai-provider
       name: '@deepseek-ai/dsh-llm-pi-ai/provider'
       config:
         provider: local-ai
-        displayName: 本地 AI（llama.cpp）
+        displayName: 本地 AI（llama.cpp / Aila）
         apiKeyEnv: LOCAL_AI_API_KEY
         api: openai-completions
         baseURL: http://127.0.0.1:8099/v1

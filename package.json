@@ -1,11 +1,22 @@
 {
   "name": "dsh-local-ai",
-  "version": "0.1.2",
-  "description": "Local AI control panel for DSH: one-click load/unload of local llama.cpp models on NVIDIA, Intel and AMD GPUs, context and multimodal settings, runtime logs, and a built-in OpenAI-compatible router exposed as a DSH model provider.",
+  "version": "0.2.0",
+  "description": "Local AI control panel for DSH: one-click load/unload of local models (llama.cpp GGUF on NVIDIA/Intel/AMD, plus Aila safetensors on Intel Arc), context and multimodal settings, runtime logs, and a built-in OpenAI-compatible router exposed as a DSH model provider.",
   "license": "MIT",
   "author": "dsh-local-ai contributors",
   "type": "module",
-  "keywords": ["dsh", "dsh-plugin", "deepseek-harness", "llama.cpp", "local-ai", "gguf", "multimodal"],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "llama.cpp",
+    "aila",
+    "intel-arc",
+    "local-ai",
+    "gguf",
+    "safetensors",
+    "multimodal"
+  ],
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -13,12 +24,33 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["index.js", "client.js", "lib", "tools", "cordis.patch.yml", "locale", "docs", "icon.svg", "README.md", "LICENSE"],
+  "files": [
+    "index.js",
+    "client.js",
+    "lib",
+    "tools",
+    "cordis.patch.yml",
+    "locale",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
   "icon": "./icon.svg",
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
-    "client": { "platform": "web", "immediately": true }
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
+    }
   },
-  "engines": { "dsh": "^0.4.0-rc.2" },
-  "repository": { "type": "git", "url": "https://github.com/JY129279/dsh-local-ai.git" }
+  "engines": {
+    "dsh": "^0.4.0-rc.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/JY129279/dsh-local-ai.git"
+  }
 }

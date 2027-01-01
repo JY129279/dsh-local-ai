@@ -101,6 +101,7 @@ window.__ModuleLoader__.load({
         powerLimitWatts: s.powerLimitWatts,
         tempLimitC: s.tempLimitC,
         autoLoadOnRequest: !!s.autoLoadOnRequest,
+        draftModelDir: s.draftModelDir || '',
       };
     }
 
@@ -160,7 +161,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'lai-logo' }, h(LocalAiIcon, { size: 24 })),
           h('div', null,
             h('h1', { className: 'lai-title' }, '本地 AI'),
-            h('p', { className: 'lai-sub' }, '本地 llama.cpp 推理控制台 · NVIDIA (CUDA) / Intel Arc (SYCL·Vulkan) / AMD (HIP·Vulkan)'))),
+            h('p', { className: 'lai-sub' }, '本地推理控制台 · llama.cpp (NVIDIA CUDA / Intel Arc SYCL·Vulkan / AMD HIP·Vulkan) + Aila (Intel Arc · Level Zero)'))),
         h('div', { className: 'lai-row' },
           pill,
           h('button', { className: 'lai-btn', disabled: busy === 'rescan', onClick: () => act('rescan', 'rescan', {}, '已重新扫描') }, busy === 'rescan' ? '扫描中…' : '重新扫描')));
@@ -184,9 +185,9 @@ window.__ModuleLoader__.load({
         st && st.lastError ? h('span', { className: 'lai-msg err' }, '最近错误：' + st.lastError) : null);
 
       const modelCard = h('div', { className: 'lai-card' },
-        h('h2', { className: 'lai-h2' }, '模型', h('small', null, '共 ' + ((st && st.models.length) || 0) + ' 个 GGUF · 点击加载会切换当前模型')),
+        h('h2', { className: 'lai-h2' }, '模型', h('small', null, '共 ' + ((st && st.models.length) || 0) + ' 个模型（GGUF + Aila safetensors 目录）· 点击加载会切换当前模型')),
         st && st.models.length === 0
-          ? h('div', { className: 'lai-empty' }, '没有发现模型。把 .gguf 文件放进模型目录后点「重新扫描」。')
+          ? h('div', { className: 'lai-empty' }, '没有发现模型。把 .gguf 文件或 Aila 的 safetensors 模型目录（含 config.json）放进模型目录后点「重新扫描」。')
           : (st ? st.models : []).map((m) => {
               const v = m.validation;
               const vTag = v
@@ -198,14 +199,16 @@ window.__ModuleLoader__.load({
               return h('div', { key: m.id, className: 'lai-model' + (loaded && loaded.id === m.id ? ' loaded' : '') },
                 h('div', { className: 'lai-model-main' },
                   h('div', { className: 'lai-model-name' }, m.name,
-                    m.mmproj ? h('span', { className: 'lai-tag ok' }, '多模态') : h('span', { className: 'lai-tag' }, '纯文本'),
+                    h('span', { className: 'lai-tag' }, m.runtime === 'aila' ? 'Aila · I卡' : 'llama.cpp'),
+                    (m.mmproj || m.vision) ? h('span', { className: 'lai-tag ok' }, '多模态') : h('span', { className: 'lai-tag' }, '纯文本'),
+                    m.draftDir ? h('span', { className: 'lai-tag ok' }, 'DFlash2 草稿') : null,
                     vTag,
                     loaded && loaded.id === m.id ? h('span', { className: 'lai-tag run' }, '运行中') : null),
-                  h('div', { className: 'lai-model-meta' }, m.id + ' · ' + fmtSize(m.sizeMB) + (m.mmproj ? ' · mmproj ' + fmtSize(m.mmprojSizeMB) : '')),
+                  h('div', { className: 'lai-model-meta' }, m.id + ' · ' + fmtSize(m.sizeMB) + (m.mmproj ? ' · mmproj ' + fmtSize(m.mmprojSizeMB) : '') + (m.draftDir ? ' · draft ' + m.draftDir : '')),
                   h('div', { className: 'lai-model-meta' }, m.file),
                   m.arch ? h('div', { className: 'lai-model-meta' }, '架构 ' + m.arch + (m.trainedContext ? ' · 训练上下文 ' + m.trainedContext : '') + ' · 对话模板 ' + (m.thinkingFormat || 'openai')) : null,
                   v && v.checks && v.checks.chat ? h('div', { className: 'lai-model-meta' },
-                    '自检：加载 ' + (v.checks.load && v.checks.load.ok ? '✓' : '✗') + ' · 对话 ' + (v.checks.chat.ok ? '✓' : '✗') + ' · 工具 ' + (v.checks.tools && v.checks.tools.ok ? '✓' : '✗') + (m.mmproj ? ' · 视觉 ' + (v.checks.vision && v.checks.vision.ok ? '✓' : '✗') : '') + (v.testedAt ? ' · ' + new Date(v.testedAt).toLocaleString() : '')) : null,
+                    '自检：加载 ' + (v.checks.load && v.checks.load.ok ? '✓' : '✗') + ' · 对话 ' + (v.checks.chat.ok ? '✓' : '✗') + ' · 工具 ' + (v.checks.tools && v.checks.tools.ok ? '✓' : '✗') + ((m.mmproj || m.vision) ? ' · 视觉 ' + (v.checks.vision && v.checks.vision.ok ? '✓' : '✗') : '') + (v.testedAt ? ' · ' + new Date(v.testedAt).toLocaleString() : '')) : null,
                   warns.map((w, i) => h('div', { key: i, className: 'lai-model-warn' }, '⚠ ' + w))),
                 h('div', { className: 'lai-row', style: { flexShrink: 0 } },
                   h('button', { className: 'lai-btn', disabled: !!loading || busy === 'verify:' + m.id || busy === 'load:' + m.id || busy === 'unload', onClick: () => act('verify:' + m.id, 'verify', { modelId: m.id }, '自检完成: ' + m.id) }, busy === 'verify:' + m.id ? '自检中…' : '自检'),
@@ -227,7 +230,7 @@ window.__ModuleLoader__.load({
               (st.backends || []).map((b) => h('option', { key: b.dir, value: b.dir }, b.kind + ' · ' + b.dir)))),
           h('label', { className: 'lai-field' },
             h('span', null, '最大上下文 tokens'),
-            h('input', { type: 'number', min: 512, max: 262144, step: 512, value: form.contextSize, onChange: (e) => setField('contextSize', Number(e.target.value)) }),
+            h('input', { type: 'number', min: 512, max: 1048576, step: 512, value: form.contextSize, onChange: (e) => setField('contextSize', Number(e.target.value)) }),
             h('div', { className: 'lai-presets' },
               [2048, 4096, 8192, 16384, 32768, 65536].map((n) => h('button', { key: n, type: 'button', onClick: () => setField('contextSize', n) }, String(n))))),
           h('label', { className: 'lai-field' },
@@ -248,7 +251,11 @@ window.__ModuleLoader__.load({
             h('span', null, '请求自动加载'),
             h('select', { value: form.autoLoadOnRequest ? '1' : '0', onChange: (e) => setField('autoLoadOnRequest', e.target.value === '1') },
               h('option', { value: '1' }, '开启 · DSH 请求时自动切换加载'),
-              h('option', { value: '0' }, '关闭 · 只在面板手动加载')))),
+              h('option', { value: '0' }, '关闭 · 只在面板手动加载'))),
+          h('label', { className: 'lai-field' },
+            h('span', null, 'Aila DFlash2 草稿目录（留空自动匹配）'),
+            h('input', { type: 'text', placeholder: '例如 E:\\AI\\models\\Qwen4-35B-A3B-Dflash2', value: form.draftModelDir, onChange: (e) => setField('draftModelDir', e.target.value) }),
+            h('small', null, 'Aila 模型专用；自动匹配模型目录里的 dflash/draft 草稿目录，也可在此手动指定'))),
         h('div', { className: 'lai-row', style: { marginTop: 16 } },
           h('button', { className: 'lai-btn primary', style: { minWidth: 120 }, disabled: busy === 'save', onClick: async () => {
             setBusy('save'); setNotice('');
@@ -259,18 +266,18 @@ window.__ModuleLoader__.load({
           h('span', { className: 'lai-model-meta' }, '路由 http://127.0.0.1:' + ((st.router && st.router.port) || 8099) + '/v1 · provider: local-ai'),
           st.power && st.power.message ? h('span', { className: 'lai-model-meta' }, '· ' + st.power.message) : null,
           dirty ? h('span', { className: 'lai-msg', style: { color: 'var(--lai-warn)', background: 'transparent', padding: 0 } }, '有未保存的更改 · 加载模型使用的是已保存的设置') : null),
-        h('div', { className: 'lai-foot' }, '在对话的模型选择器里选「本地 AI（llama.cpp）」，无需重启 DSH。'));
+        h('div', { className: 'lai-foot' }, '在对话的模型选择器里选「本地 AI」，无需重启 DSH。'));
 
       const backendsCard = st && h('div', { className: 'lai-card' },
-        h('h2', { className: 'lai-h2' }, '推理后端与设备', h('small', null, '扫描到 ' + (st.backends || []).length + ' 个 llama.cpp 构建')),
+        h('h2', { className: 'lai-h2' }, '推理后端与设备', h('small', null, '扫描到 ' + (st.backends || []).length + ' 个推理后端（llama.cpp / Aila）')),
         (st.backends || []).length === 0
-          ? h('div', { className: 'lai-empty' }, '未找到 llama-server.exe。在插件配置 backendDirs 里填 llama.cpp 构建目录（cuda/sycl/hip/vulkan）。')
+          ? h('div', { className: 'lai-empty' }, '未找到 llama-server.exe 或 AilaServer.exe。在插件配置 backendDirs 里填 llama.cpp 构建目录（cuda/sycl/hip/vulkan）或 Aila 安装目录（含 AilaServer.exe 与 aila_runtime\\AilaWorker.exe）。')
           : st.backends.map((b) => h('div', { key: b.dir, style: { marginBottom: 10 } },
-              h('div', { className: 'lai-model-name' }, b.kind + ' ', h('span', { className: 'lai-model-meta' }, b.dir)),
+              h('div', { className: 'lai-model-name' }, (b.kind === 'aila' ? 'Aila (Intel Arc) ' : b.kind + ' '), h('span', { className: 'lai-model-meta' }, b.dir)),
               h('div', { className: 'lai-dev' }, b.error ? 'error: ' + b.error : (b.devices || '（未列出设备）')))));
 
       const logCard = st && h('div', { className: 'lai-card' },
-        h('h2', { className: 'lai-h2' }, '运行日志', h('small', null, 'llama-server 标准输出/错误（最近 ' + st.logs.length + ' 行）')),
+        h('h2', { className: 'lai-h2' }, '运行日志', h('small', null, 'llama-server / AilaServer 标准输出/错误（最近 ' + st.logs.length + ' 行）')),
         h('pre', { className: 'lai-pre' }, st.logs.slice(-80).join('\n') || '（暂无日志）'));
 
       const providerCard = st && h('div', { className: 'lai-card' },

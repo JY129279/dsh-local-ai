@@ -19,7 +19,8 @@ const DATA_DIR = process.env.DSH_LOCAL_AI_DATA || path.join(os.homedir(), '.dsh'
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const LOG_FILE = path.join(DATA_DIR, 'llama-server.log');
 const API = '/api/local-ai';
-const KIND_ORDER = ['cuda', 'sycl', 'hip', 'vulkan'];
+const KIND_ORDER = ['cuda', 'sycl', 'hip', 'vulkan', 'cpu'];
+const AILA_KINDS = ['aila'];
 
 const DEFAULTS = {
   backendId: 'auto',
@@ -39,6 +40,7 @@ const DEFAULTS = {
   modelDirs: [],
   backendDirs: [],
   runtimeDllDir: '',
+  draftModelDir: '',
 };
 
 function jsonResponse(status, obj) {
@@ -50,7 +52,11 @@ function jsonResponse(status, obj) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nowIso = () => new Date().toISOString();
 const slug = (file) => {
-  let s = path.basename(file, path.extname(file)).toLowerCase();
+  let base = path.basename(String(file));
+  // only strip real weight-file extensions: a model directory such as
+  // "Qwen3-0.6B-BNB-NF4" must keep its ".6B" part (path.extname would eat it).
+  if (/\.(gguf|safetensors|bin|pt)$/i.test(base)) base = base.replace(/\.[^.]+$/, '');
+  let s = base.toLowerCase();
   s = s.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
   return s || 'model';
 };
@@ -131,6 +137,12 @@ export function apply(ctx, config = {}) {
   // ---------------------------------------------------------------- backends
   const envFor = (backend) => {
     const parts = [backend.dir];
+    if (backend.kind === 'aila') {
+      const rt = path.join(backend.dir, 'aila_runtime');
+      if (existsSync(rt)) parts.push(rt);
+      parts.push(process.env.PATH || '');
+      return { ...process.env, PATH: parts.join(path.delimiter) };
+    }
     if (backend.kind === 'sycl' && settings.runtimeDllDir && existsSync(settings.runtimeDllDir)) parts.push(settings.runtimeDllDir);
     parts.push(process.env.PATH || '');
     const env = { ...process.env, PATH: parts.join(path.delimiter) };
@@ -146,23 +158,51 @@ export function apply(ctx, config = {}) {
   function classifyDir(dir) {
     let names;
     try { names = readdirSync(dir); } catch { return null; }
-    if (!names.includes('llama-server.exe')) return null;
     const lower = names.map((n) => n.toLowerCase());
+    // Aila (Intel Arc · Level Zero) inference engine: AilaServer.exe + aria worker.
+    if (lower.includes('ailaserver.exe')) {
+      const exe = path.join(dir, names[lower.indexOf('ailaserver.exe')]);
+      const workerCandidates = [
+        path.join(dir, 'aila_runtime', 'AilaWorker.exe'),
+        path.join(dir, 'AilaWorker.exe'),
+      ];
+      const worker = workerCandidates.find((p) => existsSync(p)) || '';
+      return { kind: 'aila', dir, exe, worker };
+    }
+    if (!lower.includes('llama-server.exe')) return null;
     let kind = 'cpu';
     if (lower.some((n) => n.startsWith('ggml-cuda') || n.startsWith('cublas'))) kind = 'cuda';
     else if (lower.includes('ggml-sycl.dll')) kind = 'sycl';
     else if (lower.some((n) => n.startsWith('ggml-hip') || n.startsWith('ggml-rocm'))) kind = 'hip';
     else if (lower.includes('ggml-vulkan.dll')) kind = 'vulkan';
-    return { kind, dir, exe: path.join(dir, 'llama-server.exe') };
+    return { kind, dir, exe: path.join(dir, names[lower.indexOf('llama-server.exe')]) };
   }
 
   function probeDevices(backend) {
+    if (backend.kind === 'aila') {
+      const parts = ['Aila'];
+      const ver = (() => { try { return execFileSyncQuiet(backend.exe, ['--help']); } catch { return ''; } })();
+      const m = /Aila-(v[0-9.]+)/i.exec(backend.dir) || /Aila-(v[0-9.]+)/i.exec(ver);
+      if (m) parts.push(m[1]);
+      parts.push(backend.worker ? 'AilaWorker 已就绪' : '缺少 AilaWorker.exe');
+      parts.push('Intel Arc / Level Zero（Aurex ESIMD XMX 内核）');
+      backend.devices = parts.join(' · ');
+      if (!backend.worker) backend.error = '未找到 aila_runtime/AilaWorker.exe，无法启动 Aila';
+      return;
+    }
     try {
       const r = spawnSync(backend.exe, ['--list-devices'], { cwd: backend.dir, env: envFor(backend), timeout: 15000, encoding: 'utf8' });
       const text = strip((r.stdout || '') + '\n' + (r.stderr || ''));
       backend.devices = text.split('\n').filter((l) => l.trim()).slice(0, 14).join('\n');
       if (r.error) backend.error = String(r.error.message || r.error);
     } catch (e) { backend.error = e.message; }
+  }
+
+  function execFileSyncQuiet(exe, args) {
+    try {
+      const r = spawnSync(exe, args, { cwd: path.dirname(exe), timeout: 8000, encoding: 'utf8', windowsHide: true });
+      return strip((r.stdout || '') + (r.stderr || ''));
+    } catch { return ''; }
   }
 
   async function scanBackends() {
@@ -175,29 +215,87 @@ export function apply(ctx, config = {}) {
     backends = found;
   }
 
-  function chooseBackend() {
+  function chooseBackend(forModel) {
+    const order = forModel && forModel.runtime === 'aila' ? AILA_KINDS : KIND_ORDER;
     if (settings.backendId && settings.backendId !== 'auto') {
-      const b = backends.find((x) => x.dir === settings.backendId || x.kind === settings.backendId);
+      const b = backends.find((x) => order.includes(x.kind) && (x.dir === settings.backendId || x.kind === settings.backendId));
       if (b) return b;
     }
-    for (const kind of KIND_ORDER) {
+    for (const kind of order) {
       const b = backends.find((x) => x.kind === kind);
       if (b) return b;
     }
-    return backends[0] || null;
+    return null;
   }
 
   // ---------------------------------------------------------------- models
+  const isDraftName = (s) => /dflash|draft/i.test(s);
+  function ailaVision(cfg, arch, dirName) {
+    const tc = cfg?.text_config || cfg || {};
+    if (cfg?.vision_config || tc.vision_config) return true;
+    const mods = cfg?.modalities || cfg?.modality || tc.modalities;
+    if (Array.isArray(mods) && mods.some((x) => /image|vision/i.test(String(x)))) return true;
+    if (/vision|(^|[^a-z])vl([^a-z]|$)|qwen4/i.test(String(arch))) return true;
+    return /vision|[-_.]vl[-_.]|qwen4/i.test(dirName);
+  }
+  function ailaFamily(arch, dirName) {
+    const s = `${arch} ${dirName}`.toLowerCase();
+    if (/qwen4/.test(s)) return 'qwen4exp';
+    if (/qwen3[._]?5/.test(s)) return 'qwen35';
+    if (/qwen3/.test(s)) return 'qwen3';
+    if (/muse/.test(s)) return 'muse_glimmer';
+    if (/mistral|nemochonk/.test(s)) return 'mistral_large5';
+    if (/dory/.test(s)) return 'dory2';
+    if (/diffusion/.test(s)) return 'diffusion_gemma';
+    return 'generic';
+  }
+  /** Inspect a directory as an Aila checkpoint (HF/ModelScope safetensors layout). */
+  async function inspectAilaDir(full, depth0) {
+    let names;
+    try { names = await fsp.readdir(full, { withFileTypes: true }); } catch { return null; }
+    const fileNames = names.filter((d) => d.isFile()).map((d) => d.name);
+    if (!fileNames.includes('config.json')) return null;
+    if (fileNames.includes('adapter_config.json')) return null; // LoRA adapter, not a runnable model
+    const stfs = names.filter((d) => d.isFile() && /\.safetensors$/i.test(d.name));
+    if (!stfs.length) return null;
+    let cfg;
+    try { cfg = JSON.parse(await fsp.readFile(path.join(full, 'config.json'), 'utf8')); } catch { return null; }
+    const arch = String(cfg?.architectures?.[0] || cfg?.model_type || '').toLowerCase();
+    const dirName = path.basename(full);
+    const draft = isDraftName(dirName) || /dflash|draft/i.test(arch);
+    let bytes = 0;
+    for (const f of stfs) { try { bytes += (await fsp.stat(path.join(full, f.name))).size; } catch { /* ignore */ } }
+    const tc = cfg?.text_config || cfg || {};
+    const context = Number(tc.max_position_embeddings || cfg?.max_position_embeddings || tc.max_context_len || 0) || null;
+    return {
+      draft, dir: full, name: dirName, depth0,
+      sizeMB: Math.round(bytes / 1048576), arch,
+      family: ailaFamily(arch, dirName),
+      vision: ailaVision(cfg, arch, dirName),
+      trainedContext: context,
+    };
+  }
   async function scanModels() {
     const roots = settings.modelDirs.filter((d) => d && existsSync(d));
     const found = [];
+    const ailaMain = [];
+    const ailaDrafts = [];
     const seen = new Set();
     async function walk(dir, depth) {
       let names;
       try { names = await fsp.readdir(dir, { withFileTypes: true }); } catch { return; }
       for (const de of names) {
         const full = path.join(dir, de.name);
-        if (de.isDirectory()) { if (depth < 2) await walk(full, depth + 1); continue; }
+        if (de.isDirectory()) {
+          const aila = await inspectAilaDir(full, depth);
+          if (aila) {
+            if (aila.draft) { if (aila.sizeMB >= 10) ailaDrafts.push(aila); }
+            else if (aila.sizeMB >= 50) ailaMain.push(aila);
+            continue; // model dir contents are never GGUF model dirs
+          }
+          if (depth < 2) await walk(full, depth + 1);
+          continue;
+        }
         if (!/\.gguf$/i.test(de.name) || /mmproj/i.test(de.name)) continue;
         let st;
         try { st = await fsp.stat(full); } catch { continue; }
@@ -210,10 +308,39 @@ export function apply(ctx, config = {}) {
     for (const r of roots) await walk(r, 0);
     models = [];
     const used = new Set();
-    for (const m of found) {
-      let id = slug(m.name);
+    const uniqueId = (rawName) => {
+      let id = slug(rawName);
       while (used.has(id)) id += '-2';
       used.add(id);
+      return id;
+    };
+    // Aila checkpoint models (safetensors dirs)
+    const draftTokens = (s) => new Set(String(s).toLowerCase().replace(/[-_.]+/g, ' ').split(/\s+/)
+      .filter((t) => t.length > 1 && !/^(dflash2?|draft|model|instruct|bnb|nf4|mlx|4bit|4|agent|q2|q4|v\d+)$/.test(t)));
+    for (const a of ailaMain) {
+      const id = uniqueId(a.name);
+      let draftDir = null;
+      if (settings.draftModelDir && existsSync(settings.draftModelDir)) {
+        draftDir = settings.draftModelDir;
+      } else {
+        const mt = draftTokens(a.name);
+        let best = null, bestScore = 0;
+        for (const d of ailaDrafts) {
+          let score = 0;
+          for (const t of draftTokens(d.name)) if (mt.has(t)) score++;
+          if (score > bestScore) { bestScore = score; best = d; }
+        }
+        if (best) draftDir = best.dir;
+      }
+      models.push({
+        id, name: a.name, file: a.dir, dir: a.dir, sizeMB: a.sizeMB, mmproj: null, mmprojSizeMB: 0,
+        runtime: 'aila', vision: a.vision, draftDir,
+        arch: a.arch, family: a.family, thinkingFormat: 'openai', trainedContext: a.trainedContext,
+        warnings: backends.some((b) => b.kind === 'aila') ? [] : ['未检测到 Aila 后端（AilaServer.exe），加载前请配置 backendDirs'],
+      });
+    }
+    for (const m of found) {
+      const id = uniqueId(m.name);
       // projector: same directory, its "mmproj" subdirectory, or the parent's "mmproj" subdirectory;
       // prefer the candidate whose name shares the most tokens with the model file name.
       let mmproj = null, mmprojSizeMB = 0;
@@ -250,6 +377,7 @@ export function apply(ctx, config = {}) {
       const profile = buildProfile(meta, !!mmproj);
       models.push({
         id, name: m.name.replace(/\.gguf$/i, ''), file: m.file, sizeMB: m.sizeMB, mmproj, mmprojSizeMB, dir: m.dir,
+        runtime: 'llama', vision: !!mmproj, draftDir: null,
         arch: profile.arch || '', family: profile.family, thinkingFormat: profile.thinkingFormat,
         trainedContext: profile.maxContext || null, warnings: profile.warnings,
       });
@@ -258,7 +386,24 @@ export function apply(ctx, config = {}) {
   }
 
   // ---------------------------------------------------------------- llama-server
+  function ailaKvType() {
+    const k = String(settings.kvType || '').toLowerCase();
+    if (k === 'bf16' || k === 'f16') return 'bf16';
+    if (k === 'int8') return 'int8';
+    return 'auto';
+  }
   function buildArgs(m, opts = {}) {
+    if (m.runtime === 'aila') {
+      const a = ['--model', m.file, '--model-id', m.id, '--host', '127.0.0.1', '--port', String(settings.upstreamPort)];
+      a.push('--context', String(Math.max(32, Math.min(1048576, Number(settings.contextSize) || 4096))));
+      a.push('--kv-type', ailaKvType());
+      if (Number(settings.threads) > 0) a.push('--cpu-threads', String(Math.min(18, Number(settings.threads))));
+      if (m.family === 'qwen4exp') a.push('--ple-host-ram');
+      const draft = (settings.draftModelDir && existsSync(settings.draftModelDir)) ? settings.draftModelDir : m.draftDir;
+      if (draft) a.push('--dflash2-model', draft, '--dflash2-quant', 'nf4');
+      a.push('--mtp=auto', '--no-webui', '--log-level', 'info');
+      return a;
+    }
     const kv = opts.kvType || settings.kvType;
     const ngl = opts.ngpuLayers ?? settings.ngpuLayers;
     const a = ['-m', m.file, '--host', '127.0.0.1', '--port', String(settings.upstreamPort)];
@@ -294,14 +439,18 @@ export function apply(ctx, config = {}) {
     while (Date.now() - t0 < timeoutSec * 1000) {
       if (loadAbort) throw new Error('加载已取消');
       if (disposed) throw new Error('plugin disposed');
-      if (!proc || proc.exitCode !== null) throw new Error('llama-server 进程提前退出: ' + (lastError || '见日志'));
+      if (!proc || proc.exitCode !== null) throw new Error('推理服务进程提前退出: ' + (lastError || '见日志'));
       const r = await httpGetJson(settings.upstreamPort, '/health', 1500);
       if (r && r.status === 200) {
-        try { const j = JSON.parse(r.body); if (j && (j.status === 'ok' || j.status === 'no slot available' || j.status === undefined)) return; } catch { return; }
+        try {
+          const j = JSON.parse(r.body);
+          const st = String(j?.status ?? '').toLowerCase();
+          if (j && (st === '' || st === 'ok' || st === 'ready' || st === 'degraded' || st === 'no slot available')) return;
+        } catch { return; }
       }
       await sleep(400);
     }
-    throw new Error(`等待 llama-server 就绪超时 (${timeoutSec}s)`);
+    throw new Error(`等待推理服务就绪超时 (${timeoutSec}s)`);
   }
 
   async function stopLlama(reason = '') {
@@ -318,15 +467,20 @@ export function apply(ctx, config = {}) {
   function startLlama(m, backend, opts = {}) {
     const args = buildArgs(m, opts);
     lastError = '';
+    if (backend.kind === 'aila' && backend.worker) {
+      const mi = args.indexOf('--model');
+      if (mi >= 0) args.splice(mi + 2, 0, '--worker', backend.worker);
+      else args.push('--worker', backend.worker);
+    }
     log(`[start] ${path.basename(backend.exe)} (${backend.kind}) ${args.join(' ')}`);
     const p = spawn(backend.exe, args, { cwd: backend.dir, env: envFor(backend), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     proc = p;
     p.stdout.on('data', (d) => log(d.toString('utf8')));
     p.stderr.on('data', (d) => log(d.toString('utf8')));
     p.on('exit', (code, signal) => {
-      log(`[exit] llama-server 退出 code=${code} signal=${signal || ''}`);
+      log(`[exit] ${path.basename(backend.exe)} 退出 code=${code} signal=${signal || ''}`);
       if (proc === p) { proc = null; loaded = null; }
-      if (code !== 0 && code !== null && !loadAbort) lastError = `llama-server 退出码 ${code}`;
+      if (code !== 0 && code !== null && !loadAbort) lastError = `${path.basename(backend.exe)} 退出码 ${code}`;
     });
     p.on('error', (e) => { lastError = 'spawn failed: ' + e.message; log('[error] ' + e.message); });
     return p;
@@ -336,8 +490,10 @@ export function apply(ctx, config = {}) {
     const m = models.find((x) => x.id === modelId);
     if (!m) throw new Error('未找到模型: ' + modelId);
     if (loaded && loaded.id === modelId && proc && proc.exitCode === null) return;
-    const backend = chooseBackend();
-    if (!backend) throw new Error('没有可用的 llama.cpp 后端，请在设置里配置后端目录');
+    const backend = chooseBackend(m);
+    if (!backend) throw new Error(m.runtime === 'aila'
+      ? '没有可用的 Aila 后端（需要含 AilaServer.exe 与 aila_runtime/AilaWorker.exe 的目录），请在设置里配置后端目录'
+      : '没有可用的 llama.cpp 后端，请在设置里配置后端目录');
     await stopLlama('切换模型');
     loading = modelId;
     loadingSince = Date.now();
@@ -347,10 +503,15 @@ export function apply(ctx, config = {}) {
     // on this SYCL build, so q8_0 is the first fallback for any q4_0 request.
     // Small standard-attention models (e.g. Qwen3-VL-8B) need q4_0 KV to fit a very large
     // context, while the 35B MoE crashes in SYCL with q4_0 KV and needs q8_0.
-    const preferQ4 = settings.kvType === 'q8_0' && Number(settings.contextSize) > 65536 && (Number(m.sizeMB) || 0) < 9000;
-    const attempts = [{ kvType: preferQ4 ? 'q4_0' : settings.kvType, ngpuLayers: settings.ngpuLayers, mmprojOffload: true }];
-    if (settings.kvType !== 'q8_0' || preferQ4) attempts.push({ kvType: 'q8_0', ngpuLayers: settings.ngpuLayers, mmprojOffload: true });
-    attempts.push({ kvType: 'q8_0', ngpuLayers: Math.max(1, Math.min(Number(settings.ngpuLayers) || 99, 20)), mmprojOffload: false });
+    const attempts = [];
+    if (m.runtime === 'aila') {
+      attempts.push({});
+    } else {
+      const preferQ4 = settings.kvType === 'q8_0' && Number(settings.contextSize) > 65536 && (Number(m.sizeMB) || 0) < 9000;
+      attempts.push({ kvType: preferQ4 ? 'q4_0' : settings.kvType, ngpuLayers: settings.ngpuLayers, mmprojOffload: true });
+      if (settings.kvType !== 'q8_0' || preferQ4) attempts.push({ kvType: 'q8_0', ngpuLayers: settings.ngpuLayers, mmprojOffload: true });
+      attempts.push({ kvType: 'q8_0', ngpuLayers: Math.max(1, Math.min(Number(settings.ngpuLayers) || 99, 20)), mmprojOffload: false });
+    }
     let lastErr = null;
     try {
       for (let i = 0; i < attempts.length; i++) {
@@ -360,8 +521,11 @@ export function apply(ctx, config = {}) {
           startLlama(m, backend, att);
           await waitHealthy(settings.loadTimeoutSec);
           if (loadAbort) throw new Error('加载已取消');
-          loaded = { id: m.id, name: m.name, pid: proc.pid, backend: backend.kind, startedAt: nowIso(), contextSize: settings.contextSize, kvType: att.kvType, ngpuLayers: att.ngpuLayers };
-          log(`[ready] ${m.id} 已在 ${settings.upstreamPort} 就绪（kv=${att.kvType}, ngl=${att.ngpuLayers}${i > 0 ? '，回退参数' : ''}）`);
+          const draft = (settings.draftModelDir && existsSync(settings.draftModelDir)) ? settings.draftModelDir : m.draftDir || null;
+          loaded = m.runtime === 'aila'
+            ? { id: m.id, name: m.name, pid: proc.pid, backend: backend.kind, runtime: 'aila', startedAt: nowIso(), contextSize: Number(settings.contextSize), kvType: ailaKvType(), draftDir: draft }
+            : { id: m.id, name: m.name, pid: proc.pid, backend: backend.kind, runtime: 'llama', startedAt: nowIso(), contextSize: settings.contextSize, kvType: att.kvType, ngpuLayers: att.ngpuLayers };
+          log(`[ready] ${m.id} 已在 ${settings.upstreamPort} 就绪（${m.runtime === 'aila' ? 'Aila kv=' + ailaKvType() + (draft ? ' + DFlash2' : '') : 'kv=' + att.kvType + ', ngl=' + att.ngpuLayers}${i > 0 ? '，回退参数' : ''}）`);
           lastErr = null;
           break;
         } catch (e) {
@@ -449,9 +613,9 @@ export function apply(ctx, config = {}) {
         return result;
       }
       const talk = (content) => [{ role: 'user', content }];
-      const kw = { enable_thinking: false };
+      const kw = m.runtime === 'aila' ? { enable_thinking: false } : { chat_template_kwargs: { enable_thinking: false } };
       // 1) plain chat
-      const chat = await postUpstream({ model: modelId, messages: talk('只回复一个字：好'), max_tokens: 24, temperature: 0.1, stream: false, chat_template_kwargs: kw });
+      const chat = await postUpstream({ model: modelId, messages: talk('只回复一个字：好'), max_tokens: 24, temperature: 0.1, stream: false, ...kw });
       const chatText = String(chat?.choices?.[0]?.message?.content || '').trim();
       result.checks.chat = { ok: !!chatText, ms: chat?._ms, text: chatText.slice(0, 40), error: chat?._error || (chat?._status && chat._status !== 200 ? 'HTTP ' + chat._status : undefined) };
       if (!result.checks.chat.ok) {
@@ -463,7 +627,7 @@ export function apply(ctx, config = {}) {
         const tool = await postUpstream({
           model: modelId, messages: talk('请调用 get_weather 工具查一下北京现在的天气。'),
           tools: [{ type: 'function', function: { name: 'get_weather', description: 'Get the current weather of a city.', parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } } }],
-          tool_choice: 'auto', max_tokens: 128, temperature: 0.1, stream: false, chat_template_kwargs: kw,
+          tool_choice: 'auto', max_tokens: 128, temperature: 0.1, stream: false, ...kw,
         });
         const tc = tool?.choices?.[0]?.message?.tool_calls;
         result.checks.tools = { ok: Array.isArray(tc) && tc.length > 0, ms: tool?._ms };
@@ -472,22 +636,22 @@ export function apply(ctx, config = {}) {
           result.warnings.push('工具调用自检未通过：模型没有返回 tool_calls（DSH 的工具/技能可能不可用，普通对话不受影响）');
         }
         // 3) vision
-        if (m.mmproj) {
+        if (m.mmproj || m.vision) {
           const vis = await postUpstream({
             model: modelId,
             messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + TEST_PNG } }, { type: 'text', text: '这张图主要是什么颜色？只回答颜色。' }] }],
-            max_tokens: 24, temperature: 0.1, stream: false, chat_template_kwargs: kw,
+            max_tokens: 24, temperature: 0.1, stream: false, ...kw,
           });
           const vt = String(vis?.choices?.[0]?.message?.content || '').trim();
           result.checks.vision = { ok: !!vt, ms: vis?._ms, text: vt.slice(0, 40), error: vis?._error };
           if (!result.checks.vision.ok) {
             if (result.status === 'ok') result.status = 'warning';
-            result.warnings.push('视觉自检未通过：带图请求没有返回内容（mmproj 可能不匹配或模板不支持图片）');
+            result.warnings.push('视觉自检未通过：带图请求没有返回内容（视觉权重/模板可能不匹配）');
           }
         }
       }
       validations[modelId] = result; saveValidations();
-      log(`[verify] ${modelId}: ${result.status}（chat=${result.checks.chat?.ok} tools=${result.checks.tools?.ok}${m.mmproj ? ' vision=' + result.checks.vision?.ok : ''}）`);
+      log(`[verify] ${modelId}: ${result.status}（chat=${result.checks.chat?.ok} tools=${result.checks.tools?.ok}${(m.mmproj || m.vision) ? ' vision=' + result.checks.vision?.ok : ''}）`);
       return result;
     });
   }
@@ -672,10 +836,10 @@ export function apply(ctx, config = {}) {
     const cap = Number(settings.contextSize) || 8192;
     return models.filter((m) => validations[m.id]?.status !== 'failed').map((m) => ({
       id: m.id,
-      name: `${m.name}${m.mmproj ? ' · 多模态' : ''}（本地）`,
+      name: `${m.name}${(m.mmproj || m.vision) ? ' · 多模态' : ''}（本地·${m.runtime === 'aila' ? 'Aila' : 'llama.cpp'}）`,
       contextWindow: Math.max(512, Math.min(cap, Number(m.trainedContext) || cap)),
       maxTokens: Number(settings.maxTokens) || 4096,
-      input: m.mmproj ? ['text', 'image'] : ['text'],
+      input: (m.mmproj || m.vision) ? ['text', 'image'] : ['text'],
       reasoningEfforts: false,
       compat: {
         supportsStore: false,
@@ -708,11 +872,12 @@ export function apply(ctx, config = {}) {
   async function syncProvider(force = false) {
     try {
       const list = providerModels();
-      if (!list.length) { providerState = { synced: false, lastSyncAt: null, error: '模型目录里没有发现 GGUF 文件' }; return; }
+      if (!list.length) { providerState = { synced: false, lastSyncAt: null, error: '模型目录里没有发现 GGUF 或 Aila 模型目录' }; return; }
       const editor = ctx.get('configEditor');
       const entry = findProviderEntry();
       if (!editor || !entry) { providerState = { synced: false, lastSyncAt: null, error: 'profile 中没有 local-ai-provider 行（可能被手动删除）' }; return; }
       const cfg = {
+        displayName: '本地 AI（llama.cpp / Aila）',
         models: list,
         defaultContextWindow: Number(settings.contextSize) || 8192,
         defaultMaxTokens: Number(settings.maxTokens) || 4096,
@@ -794,7 +959,7 @@ export function apply(ctx, config = {}) {
       { path: `${API}/settings`, methods: ['POST'], requestBody: 'buffered', fetch: async (request) => {
         let body = {};
         try { body = await request.json(); } catch { return jsonResponse(400, { error: 'bad json' }); }
-        const keys = ['backendId', 'contextSize', 'maxTokens', 'ngpuLayers', 'kvType', 'flashAttn', 'threads', 'parallel', 'powerLimitWatts', 'tempLimitC', 'autoLoadOnRequest', 'modelDirs', 'backendDirs', 'runtimeDllDir'];
+        const keys = ['backendId', 'contextSize', 'maxTokens', 'ngpuLayers', 'kvType', 'flashAttn', 'threads', 'parallel', 'powerLimitWatts', 'tempLimitC', 'autoLoadOnRequest', 'modelDirs', 'backendDirs', 'runtimeDllDir', 'draftModelDir'];
         const before = JSON.stringify(settings);
         for (const k of keys) if (body && Object.prototype.hasOwnProperty.call(body, k)) settings[k] = body[k];
         settings.contextSize = Math.max(512, Math.min(262144, Number(settings.contextSize) || 8192));
@@ -810,7 +975,7 @@ export function apply(ctx, config = {}) {
         if (changed) {
           await rescan();
           await syncProvider();
-          const needReload = loaded && ['backendId', 'contextSize', 'ngpuLayers', 'kvType', 'flashAttn', 'threads', 'parallel'].some((k) => JSON.parse(before)[k] !== settings[k]);
+          const needReload = loaded && ['backendId', 'contextSize', 'ngpuLayers', 'kvType', 'flashAttn', 'threads', 'parallel', 'draftModelDir'].some((k) => JSON.parse(before)[k] !== settings[k]);
           if (needReload) ensureLoaded(loaded.id).catch((e) => { lastError = e.message; });
         }
         return jsonResponse(200, state());
