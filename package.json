@@ -1,6 +1,6 @@
 {
   "name": "dsh-local-ai",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Local AI control panel for DSH: one-click load/unload of local llama.cpp models on NVIDIA, Intel and AMD GPUs, context and multimodal settings, runtime logs, and a built-in OpenAI-compatible router exposed as a DSH model provider.",
   "license": "MIT",
   "author": "dsh-local-ai contributors",

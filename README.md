@@ -2,6 +2,8 @@
 
 给 **DeepSeek Harness (DSH)** 用的本地大模型部署 / 启动 / 调试面板，同时把本地模型接成 DSH 的模型提供者（`local-ai`）。
 
+当前版本 **0.1.2**，适配 DSH **0.4.0-rc.2**（`engines.dsh: ^0.4.0-rc.2`），已按该版本核对 `configEditor`、HMR 与 `@deepseek-ai/dsh-llm-pi-ai/provider` 配置行。
+
 - 侧边栏入口 **「本地 AI」**（和 插件 / 插件市场 / 插件工作台 同一排）。
 - 一键 **加载 / 卸载** 本地 GGUF 模型（llama.cpp）。
 - 自动探测三类显卡后端：**NVIDIA（CUDA）**、**Intel Arc（SYCL / Vulkan）**、**AMD（HIP / Vulkan）**；按目录里存在的 `ggml-*.dll` 识别 `llama-server.exe`。
