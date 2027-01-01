@@ -345,8 +345,11 @@ export function apply(ctx, config = {}) {
     // Attempt list: the user's settings first, then progressively more conservative
     // combinations. The 35B Qwen3.5 model crashes in ggml_sycl_op_mul_mat with q4_0 KV
     // on this SYCL build, so q8_0 is the first fallback for any q4_0 request.
-    const attempts = [{ kvType: settings.kvType, ngpuLayers: settings.ngpuLayers, mmprojOffload: true }];
-    if (settings.kvType !== 'q8_0') attempts.push({ kvType: 'q8_0', ngpuLayers: settings.ngpuLayers, mmprojOffload: true });
+    // Small standard-attention models (e.g. Qwen3-VL-8B) need q4_0 KV to fit a very large
+    // context, while the 35B MoE crashes in SYCL with q4_0 KV and needs q8_0.
+    const preferQ4 = settings.kvType === 'q8_0' && Number(settings.contextSize) > 65536 && (Number(m.sizeMB) || 0) < 9000;
+    const attempts = [{ kvType: preferQ4 ? 'q4_0' : settings.kvType, ngpuLayers: settings.ngpuLayers, mmprojOffload: true }];
+    if (settings.kvType !== 'q8_0' || preferQ4) attempts.push({ kvType: 'q8_0', ngpuLayers: settings.ngpuLayers, mmprojOffload: true });
     attempts.push({ kvType: 'q8_0', ngpuLayers: Math.max(1, Math.min(Number(settings.ngpuLayers) || 99, 20)), mmprojOffload: false });
     let lastErr = null;
     try {
@@ -861,3 +864,5 @@ export function apply(ctx, config = {}) {
 // fallback-kv + coalesce + cancel 00:22:23
 
 // adapt-verify 00:49:53
+
+// context-131072 + per-model kv 01:04:24
