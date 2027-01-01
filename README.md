@@ -52,3 +52,11 @@ node --check client.js
 目录：`index.js`（Host：扫描/进程/路由/DSH provider 同步）、`client.js`（浏览器端页面，`window.__ModuleLoader__` 工厂格式）、`cordis.patch.yml`（插入 `local-ai` 行与 `local-ai-provider` 行）、`locale/`、`icon.svg`。
 
 MIT License.
+
+## 加载取消与回退（0.1.1）
+
+- 同时对同一模型的多个请求（例如 DSH 自动重试）会合并到**同一个加载过程**，不会重复启动 `llama-server`。
+- 请求在加载期间被客户端中止（用户停止对话）且没有其他等待者时，会**终止 `llama-server` 并取消加载**，日志出现 `[cancel] …`，之后 60 秒内该模型不自动加载（手动加载按钮不受限）。
+- 加载失败时自动回退重试：先用用户设置的 KV 类型，失败则换 `q8_0`，再失败则降到 20 层 GPU + `--no-mmproj-offload`。
+- 面板在加载中的模型卡片上显示「取消加载」按钮；进度条显示已等待秒数。
+- 已知：`kvType=q4_0` 在这台 A770 的 SYCL 构建上对 35B 偶发 `ggml_sycl_op_mul_mat` 崩溃；默认 `q8_0` 更稳（35B / 16384 ctx 可正常加载）。

@@ -90,6 +90,9 @@ export function apply(ctx, config = {}) {
   let router = null;
   let routerListening = false;
   let disposed = false;
+  let loadAbort = false;
+  let pendingLoadWaiters = 0;
+  const loadCooldown = new Map(); // modelId -> timestamp until which auto-load is refused
   let loadChain = Promise.resolve();
   let scanLock = Promise.resolve();
   const routeDisposers = [];
@@ -242,14 +245,17 @@ export function apply(ctx, config = {}) {
   }
 
   // ---------------------------------------------------------------- llama-server
-  function buildArgs(m) {
+  function buildArgs(m, opts = {}) {
+    const kv = opts.kvType || settings.kvType;
+    const ngl = opts.ngpuLayers ?? settings.ngpuLayers;
     const a = ['-m', m.file, '--host', '127.0.0.1', '--port', String(settings.upstreamPort)];
     if (m.mmproj) a.push('--mmproj', m.mmproj);
-    a.push('-ngl', String(settings.ngpuLayers));
+    if (opts.mmprojOffload === false) a.push('--no-mmproj-offload');
+    a.push('-ngl', String(ngl));
     a.push('-c', String(settings.contextSize));
     a.push('-b', '1024', '-ub', '256');
     a.push('-fa', settings.flashAttn ? 'on' : 'off');
-    a.push('-ctk', settings.kvType, '-ctv', settings.kvType);
+    a.push('-ctk', kv, '-ctv', kv);
     if (settings.threads > 0) a.push('-t', String(settings.threads));
     if (settings.parallel > 1) a.push('--parallel', String(settings.parallel));
     a.push('--jinja', '--metrics', '--alias', m.id);
@@ -273,6 +279,7 @@ export function apply(ctx, config = {}) {
   async function waitHealthy(timeoutSec) {
     const t0 = Date.now();
     while (Date.now() - t0 < timeoutSec * 1000) {
+      if (loadAbort) throw new Error('加载已取消');
       if (disposed) throw new Error('plugin disposed');
       if (!proc || proc.exitCode !== null) throw new Error('llama-server 进程提前退出: ' + (lastError || '见日志'));
       const r = await httpGetJson(settings.upstreamPort, '/health', 1500);
@@ -295,8 +302,8 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function startLlama(m, backend) {
-    const args = buildArgs(m);
+  function startLlama(m, backend, opts = {}) {
+    const args = buildArgs(m, opts);
     lastError = '';
     log(`[start] ${path.basename(backend.exe)} (${backend.kind}) ${args.join(' ')}`);
     const p = spawn(backend.exe, args, { cwd: backend.dir, env: envFor(backend), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -306,7 +313,7 @@ export function apply(ctx, config = {}) {
     p.on('exit', (code, signal) => {
       log(`[exit] llama-server 退出 code=${code} signal=${signal || ''}`);
       if (proc === p) { proc = null; loaded = null; }
-      if (code !== 0 && code !== null) lastError = `llama-server 退出码 ${code}`;
+      if (code !== 0 && code !== null && !loadAbort) lastError = `llama-server 退出码 ${code}`;
     });
     p.on('error', (e) => { lastError = 'spawn failed: ' + e.message; log('[error] ' + e.message); });
     return p;
@@ -321,14 +328,46 @@ export function apply(ctx, config = {}) {
     await stopLlama('切换模型');
     loading = modelId;
     loadingSince = Date.now();
+    loadAbort = false;
+    // Attempt list: the user's settings first, then progressively more conservative
+    // combinations. The 35B Qwen3.5 model crashes in ggml_sycl_op_mul_mat with q4_0 KV
+    // on this SYCL build, so q8_0 is the first fallback for any q4_0 request.
+    const attempts = [{ kvType: settings.kvType, ngpuLayers: settings.ngpuLayers, mmprojOffload: true }];
+    if (settings.kvType !== 'q8_0') attempts.push({ kvType: 'q8_0', ngpuLayers: settings.ngpuLayers, mmprojOffload: true });
+    attempts.push({ kvType: 'q8_0', ngpuLayers: Math.max(1, Math.min(Number(settings.ngpuLayers) || 99, 20)), mmprojOffload: false });
+    let lastErr = null;
     try {
-      startLlama(m, backend);
-      await waitHealthy(settings.loadTimeoutSec);
-      loaded = { id: m.id, name: m.name, pid: proc.pid, backend: backend.kind, startedAt: nowIso(), contextSize: settings.contextSize };
-      log(`[ready] ${m.id} 已在 ${settings.upstreamPort} 就绪`);
+      for (let i = 0; i < attempts.length; i++) {
+        const att = attempts[i];
+        if (loadAbort) throw new Error('加载已取消');
+        try {
+          startLlama(m, backend, att);
+          await waitHealthy(settings.loadTimeoutSec);
+          if (loadAbort) throw new Error('加载已取消');
+          loaded = { id: m.id, name: m.name, pid: proc.pid, backend: backend.kind, startedAt: nowIso(), contextSize: settings.contextSize, kvType: att.kvType, ngpuLayers: att.ngpuLayers };
+          log(`[ready] ${m.id} 已在 ${settings.upstreamPort} 就绪（kv=${att.kvType}, ngl=${att.ngpuLayers}${i > 0 ? '，回退参数' : ''}）`);
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          if (loadAbort) break;
+          log(`[retry] 第 ${i + 1} 次加载失败: ${e.message}${i + 1 < attempts.length ? '，尝试更保守的参数' : ''}`);
+          await stopLlama('加载失败重试');
+        }
+      }
+      if (lastErr) throw lastErr;
+    } catch (e) {
+      if (loadAbort) {
+        await stopLlama('请求已停止，取消加载');
+        lastError = '加载已取消（对话已停止）';
+        loadCooldown.set(modelId, Date.now() + 60000);
+        log('[cancel] 加载已取消: ' + modelId);
+      }
+      throw e;
     } finally {
       loading = null;
       loadingSince = null;
+      loadAbort = false;
     }
   }
 
@@ -337,8 +376,22 @@ export function apply(ctx, config = {}) {
     loadChain = next.catch(() => {});
     return next;
   }
-  const ensureLoaded = (modelId) => runSerial(async () => { await loadModel(modelId); });
-  const unloadModel = () => runSerial(async () => { await stopLlama('手动卸载'); });
+  // Coalesce concurrent waits for the same model: retries from a client must join the
+  // in-flight load instead of queueing another loadModel (which would kill and restart
+  // llama-server and keep it loading forever).
+  let inflightLoad = null;
+  function ensureLoaded(modelId) {
+    if (loaded && loaded.id === modelId && proc && proc.exitCode === null) return Promise.resolve();
+    if (inflightLoad && inflightLoad.id === modelId) return inflightLoad.promise;
+    if (inflightLoad) loadAbort = true; // switching to a different model: cancel the current load
+    const entry = { id: modelId, promise: null };
+    entry.promise = runSerial(() => loadModel(modelId)).finally(() => {
+      if (inflightLoad === entry) inflightLoad = null;
+    });
+    inflightLoad = entry;
+    return entry.promise;
+  }
+  const unloadModel = () => { loadAbort = true; return runSerial(async () => { await stopLlama('手动卸载'); }); };
 
   // ---------------------------------------------------------------- router
   function readBody(req, limit = 200 * 1024 * 1024) {
@@ -403,7 +456,26 @@ export function apply(ctx, config = {}) {
           return;
         }
         if (settings.autoLoadOnRequest && (!loaded || loaded.id !== modelId || !proc || proc.exitCode !== null)) {
-          await ensureLoaded(modelId);
+          const until = loadCooldown.get(modelId) || 0;
+          if (Date.now() < until) {
+            res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: { message: `模型 ${modelId} 的加载被用户停止，稍后再试或手动加载`, type: 'load_cancelled' } }));
+            return;
+          }
+          pendingLoadWaiters++;
+          let settled = false;
+          const leave = (aborted) => {
+            if (settled) return;
+            settled = true;
+            pendingLoadWaiters = Math.max(0, pendingLoadWaiters - 1);
+            if (aborted && loading && pendingLoadWaiters === 0) {
+              loadAbort = true;
+              log('[cancel] 客户端已停止请求，取消加载 ' + loading);
+            }
+          };
+          res.on('close', () => leave(!res.writableEnded));
+          try { await ensureLoaded(modelId); } finally { leave(false); }
+          if (res.destroyed) return;
         } else if (!loaded || loaded.id !== modelId || !proc || proc.exitCode !== null) {
           res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: { message: `模型 ${modelId} 未加载；请先在本地 AI 面板加载，或开启自动加载`, type: 'model_not_loaded' } }));
@@ -591,6 +663,7 @@ export function apply(ctx, config = {}) {
         const id = body && typeof body.modelId === 'string' ? body.modelId : '';
         if (!id) return jsonResponse(400, { error: 'missing modelId' });
         if (!models.some((m) => m.id === id)) return jsonResponse(404, { error: 'unknown model: ' + id });
+        loadCooldown.delete(id);
         ensureLoaded(id).catch((e) => { lastError = e.message; log('[error] ' + e.message); });
         return jsonResponse(200, { accepted: true, modelId: id });
       } },
@@ -653,3 +726,15 @@ export function apply(ctx, config = {}) {
 // touch 07:33:04
 
 // hmr 07:36:54
+
+// hmr 07:40:31
+
+// cancel-on-abort 08:12:16
+
+// coalesce-load 08:13:48
+
+// cooldown 08:14:59
+
+// stop-now 08:17:11
+
+// fallback-kv + coalesce + cancel 00:22:23

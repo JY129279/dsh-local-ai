@@ -194,8 +194,10 @@ window.__ModuleLoader__.load({
             h('div', { className: 'lai-row', style: { flexShrink: 0 } },
               loaded && loaded.id === m.id
                 ? h('button', { className: 'lai-btn danger', disabled: busy === 'unload', onClick: () => act('unload', 'unload', {}, '已卸载') }, busy === 'unload' ? '卸载中…' : '卸载')
-                : h('button', { className: 'lai-btn primary', disabled: !!loading || busy === 'load:' + m.id, onClick: () => act('load:' + m.id, 'load', { modelId: m.id }, '已开始加载 ' + m.id) },
-                    loading === m.id || busy === 'load:' + m.id ? '加载中…' : '加载')))));
+                : loading === m.id
+                  ? h('button', { className: 'lai-btn danger', disabled: busy === 'unload', onClick: () => act('unload', 'unload', {}, '已取消加载') }, busy === 'unload' ? '取消中…' : '取消加载')
+                  : h('button', { className: 'lai-btn primary', disabled: !!loading || busy === 'load:' + m.id, onClick: () => act('load:' + m.id, 'load', { modelId: m.id }, '已开始加载 ' + m.id) },
+                      busy === 'load:' + m.id ? '加载中…' : '加载')))));
 
       const settingsCard = form && st && h('div', { className: 'lai-card' },
         h('h2', { className: 'lai-h2' }, '运行设置', h('small', null, '保存后立即生效 · 修改后端或上下文会自动重启已加载模型')),
