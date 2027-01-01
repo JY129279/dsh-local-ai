@@ -60,3 +60,16 @@ MIT License.
 - 加载失败时自动回退重试：先用用户设置的 KV 类型，失败则换 `q8_0`，再失败则降到 20 层 GPU + `--no-mmproj-offload`。
 - 面板在加载中的模型卡片上显示「取消加载」按钮；进度条显示已等待秒数。
 - 已知：`kvType=q4_0` 在这台 A770 的 SYCL 构建上对 35B 偶发 `ggml_sycl_op_mul_mat` 崩溃；默认 `q8_0` 更稳（35B / 16384 ctx 可正常加载）。
+
+## 自动化适配与自检（0.1.1）
+
+新加入的模型不能保证“放进来就能用”，插件把这一步做成可检查的流程：
+
+- **扫描时读取 GGUF 元数据**（`lib/gguf.js`）：架构 `general.architecture`、是否带 `tokenizer.chat_template`、训练上下文长度；`lib/adapt.js` 据此选择 DSH 的兼容模式（Qwen 系 → `qwen-chat-template`，DeepSeek → `deepseek`，其余 → `openai`），并把训练上下文作为模型 `contextWindow` 的上限。
+- **自检 `POST /api/local-ai/verify`**（面板模型卡片上的「自检」按钮）：依次加载模型 → 短对话（正文非空）→ 工具调用（是否返回 `tool_calls`）→ 带图请求（有 mmproj 时，检查图像可读）。结果写入 `validations.json` 并显示在模型卡片上：
+  - `已验证`（全部通过）
+  - `已验证 · 有警告`（对话可用，但工具或视觉自检未过）
+  - `不可用（未通过自检）`（加载或对话失败）——自动加载会拒绝该模型，DSH 模型列表同步时也会排除它。
+- **自动自检**：首次加载（手动或 DSH 自动加载）成功后会自动跑一次自检并回写 DSH 的 provider 模型列表。
+- **命令行适配检查**：`node tools/adapt-model.mjs <model.gguf> [--mmproj]` 打印元数据、推导出的兼容配置和不适配警告（缺对话模板、未知架构、读不到元数据等）。
+- 已知不支持：没有对话模板的基座模型（base）、llama.cpp 不支持的架构/量化、显存放不下的模型组合会在自检里标为失败或警告。

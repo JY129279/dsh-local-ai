@@ -11,6 +11,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { promises as fsp, existsSync, mkdirSync, readFileSync, readdirSync, watch, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { readGgufMeta } from './lib/gguf.js';
+import { buildProfile } from './lib/adapt.js';
 
 const PLUGIN = 'dsh-local-ai';
 const DATA_DIR = process.env.DSH_LOCAL_AI_DATA || path.join(os.homedir(), '.dsh', 'plugin-data', PLUGIN);
@@ -71,6 +73,10 @@ export function apply(ctx, config = {}) {
     if (!Array.isArray(settings.modelDirs) || !settings.modelDirs.length) settings.modelDirs = defaults.modelDirs;
     if (!Array.isArray(settings.backendDirs) || !settings.backendDirs.length) settings.backendDirs = defaults.backendDirs;
   } catch { /* first run */ }
+  const VALIDATION_FILE = path.join(DATA_DIR, 'validations.json');
+  let validations = {};
+  try { validations = JSON.parse(readFileSync(VALIDATION_FILE, 'utf8')) || {}; } catch { /* first run */ }
+  const saveValidations = () => { try { writeFileSync(VALIDATION_FILE, JSON.stringify(validations, null, 2), 'utf8'); } catch { /* ignore */ } };
 
   /** @type {{kind:string,dir:string,exe:string,devices:string,error?:string}[]} */
   let backends = [];
@@ -239,7 +245,14 @@ export function apply(ctx, config = {}) {
           mmprojSizeMB = Math.round(st.size / 1048576);
         }
       } catch { /* none */ }
-      models.push({ id, name: m.name.replace(/\.gguf$/i, ''), file: m.file, sizeMB: m.sizeMB, mmproj, mmprojSizeMB, dir: m.dir });
+      let meta;
+      try { meta = await readGgufMeta(m.file); } catch (e) { meta = { ok: false, error: e.message }; }
+      const profile = buildProfile(meta, !!mmproj);
+      models.push({
+        id, name: m.name.replace(/\.gguf$/i, ''), file: m.file, sizeMB: m.sizeMB, mmproj, mmprojSizeMB, dir: m.dir,
+        arch: profile.arch || '', family: profile.family, thinkingFormat: profile.thinkingFormat,
+        trainedContext: profile.maxContext || null, warnings: profile.warnings,
+      });
     }
     models.sort((a, b) => a.name.localeCompare(b.name));
   }
@@ -393,6 +406,89 @@ export function apply(ctx, config = {}) {
   }
   const unloadModel = () => { loadAbort = true; return runSerial(async () => { await stopLlama('手动卸载'); }); };
 
+  // ---------------------------------------------------------------- model self-test
+  const TEST_PNG = 'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAACLSURBVHhe7dAhAQBADIDAJVn/UN9l76kA4gySebtnNgw2DWCwaQCDTQMYbBrAYNMABpsGMNg0gMGmAQw2DWCwaQCDTQMYbBrAYNMABpsGMNg0gMGmAQw2DWCwaQCDTQMYbBrAYNMABpsGMNg0gMGmAQw2DWCwaQCDTQMYbBrAYNMABpsGMNg0gMHmA+xncfBUukEyAAAAAElFTkSuQmCC';
+
+  function postUpstream(payload, timeoutMs = 180000) {
+    return new Promise((resolve) => {
+      const t0 = Date.now();
+      const data = Buffer.from(JSON.stringify(payload), 'utf8');
+      const req = httpRequest({ host: '127.0.0.1', port: settings.upstreamPort, path: '/v1/chat/completions', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': data.length } }, (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          let j = null;
+          try { j = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { /* ignore */ }
+          resolve({ ...(j || {}), _ms: Date.now() - t0, _status: res.statusCode, _error: j ? undefined : Buffer.concat(chunks).toString('utf8').slice(0, 200) });
+        });
+      });
+      req.on('error', (e) => resolve({ _error: e.message, _ms: Date.now() - t0 }));
+      req.on('timeout', () => { req.destroy(); resolve({ _error: 'timeout', _ms: Date.now() - t0 }); });
+      req.setTimeout(timeoutMs);
+      req.end(data);
+    });
+  }
+
+  async function verifyModel(modelId) {
+    const m = models.find((x) => x.id === modelId);
+    if (!m) throw new Error('未找到模型: ' + modelId);
+    return runSerial(async () => {
+      const result = { status: 'ok', checks: {}, warnings: [...(m.warnings || [])], testedAt: nowIso(), arch: m.arch || '', thinkingFormat: m.thinkingFormat || 'openai' };
+      try {
+        await loadModel(modelId);
+        result.checks.load = { ok: true };
+      } catch (e) {
+        result.status = 'failed';
+        result.checks.load = { ok: false, error: e.message };
+        result.warnings.push('模型加载失败：' + e.message);
+        validations[modelId] = result; saveValidations();
+        log(`[verify] ${modelId}: failed（加载失败）`);
+        return result;
+      }
+      const talk = (content) => [{ role: 'user', content }];
+      const kw = { enable_thinking: false };
+      // 1) plain chat
+      const chat = await postUpstream({ model: modelId, messages: talk('只回复一个字：好'), max_tokens: 24, temperature: 0.1, stream: false, chat_template_kwargs: kw });
+      const chatText = String(chat?.choices?.[0]?.message?.content || '').trim();
+      result.checks.chat = { ok: !!chatText, ms: chat?._ms, text: chatText.slice(0, 40), error: chat?._error || (chat?._status && chat._status !== 200 ? 'HTTP ' + chat._status : undefined) };
+      if (!result.checks.chat.ok) {
+        result.status = 'failed';
+        result.warnings.push('对话自检失败：模型没有返回正文（可能是对话模板/思考模式问题）');
+      }
+      // 2) tool calling
+      if (result.status !== 'failed') {
+        const tool = await postUpstream({
+          model: modelId, messages: talk('请调用 get_weather 工具查一下北京现在的天气。'),
+          tools: [{ type: 'function', function: { name: 'get_weather', description: 'Get the current weather of a city.', parameters: { type: 'object', properties: { city: { type: 'string' } }, required: ['city'] } } }],
+          tool_choice: 'auto', max_tokens: 128, temperature: 0.1, stream: false, chat_template_kwargs: kw,
+        });
+        const tc = tool?.choices?.[0]?.message?.tool_calls;
+        result.checks.tools = { ok: Array.isArray(tc) && tc.length > 0, ms: tool?._ms };
+        if (!result.checks.tools.ok) {
+          if (result.status === 'ok') result.status = 'warning';
+          result.warnings.push('工具调用自检未通过：模型没有返回 tool_calls（DSH 的工具/技能可能不可用，普通对话不受影响）');
+        }
+        // 3) vision
+        if (m.mmproj) {
+          const vis = await postUpstream({
+            model: modelId,
+            messages: [{ role: 'user', content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,' + TEST_PNG } }, { type: 'text', text: '这张图主要是什么颜色？只回答颜色。' }] }],
+            max_tokens: 24, temperature: 0.1, stream: false, chat_template_kwargs: kw,
+          });
+          const vt = String(vis?.choices?.[0]?.message?.content || '').trim();
+          result.checks.vision = { ok: !!vt, ms: vis?._ms, text: vt.slice(0, 40), error: vis?._error };
+          if (!result.checks.vision.ok) {
+            if (result.status === 'ok') result.status = 'warning';
+            result.warnings.push('视觉自检未通过：带图请求没有返回内容（mmproj 可能不匹配或模板不支持图片）');
+          }
+        }
+      }
+      validations[modelId] = result; saveValidations();
+      log(`[verify] ${modelId}: ${result.status}（chat=${result.checks.chat?.ok} tools=${result.checks.tools?.ok}${m.mmproj ? ' vision=' + result.checks.vision?.ok : ''}）`);
+      return result;
+    });
+  }
+
   // ---------------------------------------------------------------- router
   function readBody(req, limit = 200 * 1024 * 1024) {
     return new Promise((resolve, reject) => {
@@ -456,6 +552,11 @@ export function apply(ctx, config = {}) {
           return;
         }
         if (settings.autoLoadOnRequest && (!loaded || loaded.id !== modelId || !proc || proc.exitCode !== null)) {
+          if (validations[modelId]?.status === 'failed') {
+            res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: { message: `模型 ${modelId} 未通过自检（${(validations[modelId].warnings || []).slice(-1)[0] || '见本地 AI 面板'}），已拒绝自动加载`, type: 'model_incompatible' } }));
+            return;
+          }
           const until = loadCooldown.get(modelId) || 0;
           if (Date.now() < until) {
             res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
@@ -476,6 +577,9 @@ export function apply(ctx, config = {}) {
           res.on('close', () => leave(!res.writableEnded));
           try { await ensureLoaded(modelId); } finally { leave(false); }
           if (res.destroyed) return;
+          if (!validations[modelId]) {
+            verifyModel(modelId).then((v) => { if (v.status === 'failed') syncProvider(); }).catch((e) => log('[verify] ' + e.message));
+          }
         } else if (!loaded || loaded.id !== modelId || !proc || proc.exitCode !== null) {
           res.writeHead(503, { 'content-type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: { message: `模型 ${modelId} 未加载；请先在本地 AI 面板加载，或开启自动加载`, type: 'model_not_loaded' } }));
@@ -562,10 +666,11 @@ export function apply(ctx, config = {}) {
 
   // ---------------------------------------------------------------- DSH provider sync
   function providerModels() {
-    return models.map((m) => ({
+    const cap = Number(settings.contextSize) || 8192;
+    return models.filter((m) => validations[m.id]?.status !== 'failed').map((m) => ({
       id: m.id,
       name: `${m.name}${m.mmproj ? ' · 多模态' : ''}（本地）`,
-      contextWindow: Number(settings.contextSize) || 8192,
+      contextWindow: Math.max(512, Math.min(cap, Number(m.trainedContext) || cap)),
       maxTokens: Number(settings.maxTokens) || 4096,
       input: m.mmproj ? ['text', 'image'] : ['text'],
       reasoningEfforts: false,
@@ -574,7 +679,7 @@ export function apply(ctx, config = {}) {
         supportsDeveloperRole: false,
         supportsReasoningEffort: false,
         maxTokensField: 'max_tokens',
-        thinkingFormat: 'qwen-chat-template',
+        thinkingFormat: m.thinkingFormat || 'openai',
       },
     }));
   }
@@ -638,7 +743,7 @@ export function apply(ctx, config = {}) {
       ok: true,
       settings,
       backends: backends.map((b) => ({ kind: b.kind, dir: b.dir, devices: b.devices || '', error: b.error || '' })),
-      models,
+      models: models.map((m) => ({ ...m, validation: validations[m.id] || null })),
       loaded,
       loading,
       loadingSince,
@@ -664,8 +769,24 @@ export function apply(ctx, config = {}) {
         if (!id) return jsonResponse(400, { error: 'missing modelId' });
         if (!models.some((m) => m.id === id)) return jsonResponse(404, { error: 'unknown model: ' + id });
         loadCooldown.delete(id);
-        ensureLoaded(id).catch((e) => { lastError = e.message; log('[error] ' + e.message); });
+        ensureLoaded(id)
+          .then(() => { if (!validations[id]) verifyModel(id).catch((e) => log('[verify] ' + e.message)); })
+          .catch((e) => { lastError = e.message; log('[error] ' + e.message); });
         return jsonResponse(200, { accepted: true, modelId: id });
+      } },
+      { path: `${API}/verify`, methods: ['POST'], requestBody: 'buffered', fetch: async (request) => {
+        let body = {};
+        try { body = await request.json(); } catch { /* ignore */ }
+        const id = body && typeof body.modelId === 'string' ? body.modelId : '';
+        if (!id) return jsonResponse(400, { error: 'missing modelId' });
+        if (!models.some((m) => m.id === id)) return jsonResponse(404, { error: 'unknown model: ' + id });
+        try {
+          const validation = await verifyModel(id);
+          await syncProvider();
+          return jsonResponse(200, { ok: true, modelId: id, validation, state: state() });
+        } catch (e) {
+          return jsonResponse(500, { ok: false, error: e.message });
+        }
       } },
       { path: `${API}/settings`, methods: ['POST'], requestBody: 'buffered', fetch: async (request) => {
         let body = {};
@@ -738,3 +859,5 @@ export function apply(ctx, config = {}) {
 // stop-now 08:17:11
 
 // fallback-kv + coalesce + cancel 00:22:23
+
+// adapt-verify 00:49:53

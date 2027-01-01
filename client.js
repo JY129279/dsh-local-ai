@@ -55,6 +55,9 @@ window.__ModuleLoader__.load({
 .lai-tag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11px;border:1px solid var(--lai-line2);color:var(--lai-muted);font-weight:400}
 .lai-tag.ok{color:var(--lai-ok);border-color:color-mix(in srgb,var(--lai-ok) 55%,transparent)}
 .lai-tag.run{color:#fff;background:#2f9e68;border-color:#2f9e68}
+.lai-tag.warn{color:var(--lai-warn);border-color:color-mix(in srgb,var(--lai-warn) 55%,transparent)}
+.lai-tag.err{color:var(--lai-err);border-color:color-mix(in srgb,var(--lai-err) 55%,transparent)}
+.lai-model-warn{font-size:12px;color:var(--lai-warn);margin-top:4px;line-height:1.5}
 .lai-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:14px 16px}
 .lai-field{display:flex;flex-direction:column;gap:6px;font-size:12px;color:var(--lai-muted);min-width:0}
 .lai-field>span{font-weight:500}
@@ -184,20 +187,35 @@ window.__ModuleLoader__.load({
         h('h2', { className: 'lai-h2' }, '模型', h('small', null, '共 ' + ((st && st.models.length) || 0) + ' 个 GGUF · 点击加载会切换当前模型')),
         st && st.models.length === 0
           ? h('div', { className: 'lai-empty' }, '没有发现模型。把 .gguf 文件放进模型目录后点「重新扫描」。')
-          : (st ? st.models : []).map((m) => h('div', { key: m.id, className: 'lai-model' + (loaded && loaded.id === m.id ? ' loaded' : '') },
-            h('div', { className: 'lai-model-main' },
-              h('div', { className: 'lai-model-name' }, m.name,
-                m.mmproj ? h('span', { className: 'lai-tag ok' }, '多模态') : h('span', { className: 'lai-tag' }, '纯文本'),
-                loaded && loaded.id === m.id ? h('span', { className: 'lai-tag run' }, '运行中') : null),
-              h('div', { className: 'lai-model-meta' }, m.id + ' · ' + fmtSize(m.sizeMB) + (m.mmproj ? ' · mmproj ' + fmtSize(m.mmprojSizeMB) : '')),
-              h('div', { className: 'lai-model-meta' }, m.file)),
-            h('div', { className: 'lai-row', style: { flexShrink: 0 } },
-              loaded && loaded.id === m.id
-                ? h('button', { className: 'lai-btn danger', disabled: busy === 'unload', onClick: () => act('unload', 'unload', {}, '已卸载') }, busy === 'unload' ? '卸载中…' : '卸载')
-                : loading === m.id
-                  ? h('button', { className: 'lai-btn danger', disabled: busy === 'unload', onClick: () => act('unload', 'unload', {}, '已取消加载') }, busy === 'unload' ? '取消中…' : '取消加载')
-                  : h('button', { className: 'lai-btn primary', disabled: !!loading || busy === 'load:' + m.id, onClick: () => act('load:' + m.id, 'load', { modelId: m.id }, '已开始加载 ' + m.id) },
-                      busy === 'load:' + m.id ? '加载中…' : '加载')))));
+          : (st ? st.models : []).map((m) => {
+              const v = m.validation;
+              const vTag = v
+                ? (v.status === 'ok' ? h('span', { className: 'lai-tag ok' }, '已验证')
+                  : v.status === 'warning' ? h('span', { className: 'lai-tag warn' }, '已验证 · 有警告')
+                    : h('span', { className: 'lai-tag err' }, '不可用（未通过自检）'))
+                : h('span', { className: 'lai-tag' }, '未自检');
+              const warns = [...(m.warnings || []), ...((v && v.warnings) || [])].filter((w, i, a) => a.indexOf(w) === i);
+              return h('div', { key: m.id, className: 'lai-model' + (loaded && loaded.id === m.id ? ' loaded' : '') },
+                h('div', { className: 'lai-model-main' },
+                  h('div', { className: 'lai-model-name' }, m.name,
+                    m.mmproj ? h('span', { className: 'lai-tag ok' }, '多模态') : h('span', { className: 'lai-tag' }, '纯文本'),
+                    vTag,
+                    loaded && loaded.id === m.id ? h('span', { className: 'lai-tag run' }, '运行中') : null),
+                  h('div', { className: 'lai-model-meta' }, m.id + ' · ' + fmtSize(m.sizeMB) + (m.mmproj ? ' · mmproj ' + fmtSize(m.mmprojSizeMB) : '')),
+                  h('div', { className: 'lai-model-meta' }, m.file),
+                  m.arch ? h('div', { className: 'lai-model-meta' }, '架构 ' + m.arch + (m.trainedContext ? ' · 训练上下文 ' + m.trainedContext : '') + ' · 对话模板 ' + (m.thinkingFormat || 'openai')) : null,
+                  v && v.checks && v.checks.chat ? h('div', { className: 'lai-model-meta' },
+                    '自检：加载 ' + (v.checks.load && v.checks.load.ok ? '✓' : '✗') + ' · 对话 ' + (v.checks.chat.ok ? '✓' : '✗') + ' · 工具 ' + (v.checks.tools && v.checks.tools.ok ? '✓' : '✗') + (m.mmproj ? ' · 视觉 ' + (v.checks.vision && v.checks.vision.ok ? '✓' : '✗') : '') + (v.testedAt ? ' · ' + new Date(v.testedAt).toLocaleString() : '')) : null,
+                  warns.map((w, i) => h('div', { key: i, className: 'lai-model-warn' }, '⚠ ' + w))),
+                h('div', { className: 'lai-row', style: { flexShrink: 0 } },
+                  h('button', { className: 'lai-btn', disabled: !!loading || busy === 'verify:' + m.id || busy === 'load:' + m.id || busy === 'unload', onClick: () => act('verify:' + m.id, 'verify', { modelId: m.id }, '自检完成: ' + m.id) }, busy === 'verify:' + m.id ? '自检中…' : '自检'),
+                  loaded && loaded.id === m.id
+                    ? h('button', { className: 'lai-btn danger', disabled: busy === 'unload', onClick: () => act('unload', 'unload', {}, '已卸载') }, busy === 'unload' ? '卸载中…' : '卸载')
+                    : loading === m.id
+                      ? h('button', { className: 'lai-btn danger', disabled: busy === 'unload', onClick: () => act('unload', 'unload', {}, '已取消加载') }, busy === 'unload' ? '取消中…' : '取消加载')
+                      : h('button', { className: 'lai-btn primary', disabled: !!loading || busy === 'load:' + m.id, onClick: () => act('load:' + m.id, 'load', { modelId: m.id }, '已开始加载 ' + m.id) },
+                          busy === 'load:' + m.id ? '加载中…' : '加载')));
+            }));
 
       const settingsCard = form && st && h('div', { className: 'lai-card' },
         h('h2', { className: 'lai-h2' }, '运行设置', h('small', null, '保存后立即生效 · 修改后端或上下文会自动重启已加载模型')),
